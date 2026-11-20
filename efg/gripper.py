@@ -635,7 +635,7 @@ class GripperCtl:
                 except Exception as exc:
                     print(f"경고: 릴리즈 실패 후 그리퍼 정지 실패 ({exc})")
 
-    def grip(self, check=None):
+    def grip(self, check=None, on_command=None):
         """닫아서 파지. 반환: (success, finger_pos_pct).
 
         이동 시작 검증(재전송 1회) 후, 접촉 정지가 정상이므로 잼 보호 없이
@@ -645,9 +645,22 @@ class GripperCtl:
         빈 파지만 False를 반환한다. 구동·통신·정착 실패는 예외로 구분하여
         파지 판정을 끈 실행에서도 상승하지 않게 한다. check는 닫힘 시작과
         대기 중, 정착 후의 외부 로봇/카메라 상태를 검사한다.
+        on_command는 실제 close 송신 직전 requested, 직후 acknowledged(bool)를
+        알린다. 재전송도 같은 파지 시도이며 ACK 유실은 미실행을 뜻하지 않는다.
         """
         send = ((lambda: self._set_raw_open_pct(0.0))
                 if self.grip_mode == "position" else self._cmd_close)
+        if on_command is not None:
+            raw_send = send
+
+            def send():
+                # Journal before I/O: a lost ACK or process interruption must
+                # not erase a potentially executed grasp from the denominator.
+                on_command("requested")
+                acknowledged = raw_send()
+                on_command("acknowledged", bool(acknowledged))
+                return acknowledged
+
         try:
             if check:
                 check()

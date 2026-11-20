@@ -1,0 +1,2 @@
+# Read-only access for DYMO M25; does not change permissions on other HID devices.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0922", ATTRS{idProduct}=="8009", GROUP="plugdev", MODE="0640"

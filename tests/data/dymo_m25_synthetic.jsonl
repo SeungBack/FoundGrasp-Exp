@@ -1,0 +1,9 @@
+{"type":"session","schema_version":1,"created_utc":"1970-01-01T00:00:00+00:00","source":"synthetic: zero, motion, 100g; NOT a hardware measurement","monotonic_s":0.0,"device":null,"stability":{"window_s":1.0,"tolerance_g":2.0,"min_samples":3,"max_gap_s":1.0}}
+{"type":"sample","timestamp_utc":"1970-01-01T00:00:00+00:00","monotonic_s":0.0,"raw_hex":"030202000000"}
+{"type":"sample","timestamp_utc":"1970-01-01T00:00:00.500000+00:00","monotonic_s":0.5,"raw_hex":"030202000000"}
+{"type":"sample","timestamp_utc":"1970-01-01T00:00:01+00:00","monotonic_s":1.0,"raw_hex":"030202000000"}
+{"type":"sample","timestamp_utc":"1970-01-01T00:00:01.500000+00:00","monotonic_s":1.5,"raw_hex":"030302002800"}
+{"type":"sample","timestamp_utc":"1970-01-01T00:00:02+00:00","monotonic_s":2.0,"raw_hex":"030402006400"}
+{"type":"sample","timestamp_utc":"1970-01-01T00:00:02.500000+00:00","monotonic_s":2.5,"raw_hex":"030402006400"}
+{"type":"sample","timestamp_utc":"1970-01-01T00:00:03+00:00","monotonic_s":3.0,"raw_hex":"030402006400"}
+{"type":"end","reason":"synthetic_example","exit_code":0,"samples":7,"monotonic_s":3.0}

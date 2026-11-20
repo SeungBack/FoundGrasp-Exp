@@ -780,3 +780,271 @@ AnyGrasp는 공유 충돌 검사를 적용하고 SDK의 개방 폭을 그대로 
 실패한 뒤 사용자 입력을 기다리며, 재추론 중에는 홈 이동과 파지 동작을 하지 않습니다.
 refiner 로그는 최종 NMS 이전 후보의 측정면 기각·예산 제외·네트워크 평가 후
 0점 수를 구분합니다. 점수와 원본 후보 처리 순서는 변경하지 않습니다.
+
+## 목적지 도착 감지 예비 실험
+
+물체 등록 전에도 `scripts/check_delivery.py`로 수거함의 **전후 무게 증가**를 점검할 수
+있습니다. 로봇·카메라를 연결하지 않습니다. 수거함 전체를 저울 위에 놓고, 테이블·케이블·손이
+수거함의 무게를 받치지 않게 합니다. HOLD를 해제하고 단위를 유지하세요.
+
+```bash
+# 현재 로봇 예비 설정과 같은 1g 직접 비교 / 첫 증가 감지
+python scripts/check_delivery.py --min-increase-g 1 --threshold-rule direct \
+  --positive-detection first_increase --min-samples 2
+```
+
+1. Enter로 기준 무게를 측정합니다.
+2. 한 개 이상을 수거함에 추가하거나, 아무것도 추가하지 않습니다.
+3. 손을 떼고 Enter를 누르면 사후 무게를 읽고 기준과 비교합니다.
+4. 다음 시험을 반복하거나 q로 종료합니다. 수거함을 비워야 하면 다음 기준 측정 전에 비웁니다.
+
+`--trials 3`처럼 시험 횟수를 제한하거나, `--outdir PATH`, `--device /dev/hidrawN`,
+`--timeout 15`를 지정할 수 있습니다. 안정 조건 옵션은 아래 저울 점검 도구와 같습니다.
+임계값보다 작은 물체는 감지되지 않을 수 있으므로 무투입·한 개·여러 개·가벼운 물체를 각각
+반복하고 실제 투입과 판정을 대조합니다. 수동 투입 시험은 로봇 GSR로 세지 않습니다.
+
+### 판정과 기록
+
+현재 로봇 설정은 `threshold_rule: direct`, `min_increase_g: 1`입니다. 유효한 측정값의
+차이가 **1g 이상이면 성공**, **1g 미만이면 실패**로 기록하고 다음 시도로 진행합니다.
+경계에 걸렸다는 이유로 `threshold_ambiguous`를 만들지 않으며, 음수 차이도 미감지로 기록합니다.
+눈금 범위(`delta_range_g`)는 근거로 보존하지만 직접 비교의 성공/실패를 바꾸지 않습니다.
+oz 0.1 눈금은 약 2.835g이므로 현재 oz 모드에서는 한 눈금 증가부터 감지합니다.
+이는 1g 측정 분해능을 뜻하지 않습니다. 단위 변경·유효 무게 미수신·시간 초과 등은
+계속 보류/오류로 남기고 중단합니다.
+
+`threshold_rule: resolution_band` 또는 수동 도구의 `--threshold-rule resolution_band`를
+사용하면 기존 방식으로 비교합니다. 수동 도구에서 이 옵션을 생략한 기본값도 `resolution_band`입니다.
+이 방식은 중앙값 차이뿐 아니라 안정 구간의 최소·최대와 표시 증분을 포함한 범위를 비교합니다.
+표시 증분은 HID 단위/지수에서 읽되 M25의 최소 2g보다 작게 취급하지 않습니다. 이는
+임계값 근처를 보류하기 위한 범위이며 통계적 신뢰구간이나 보정된 정확도가 아닙니다.
+예를 들어 같은 값이 반복되는 g 모드에서 임계값 5g, 차이 6g이면 범위가 4~8g이므로 보류합니다.
+oz 0.1 표시의 증분은 약 2.835g으로 처리합니다.
+
+- 범위 전체가 임계값 이상: `delivery_detected=true`.
+- 범위 전체가 임계값 미만: `false` — 증가 미감지이며 실제 미도착의 확정 라벨은 아닙니다.
+- 경계에 걸림·단위/증분 변경·허용 변동보다 큰 감소: `null`(보류).
+- 불안정·단절 등 측정 오류: `null`과 오류 사유를 기록합니다.
+
+보류나 오류가 발생하면 새 시도를 시작하지 않습니다. 상태 확인 후 새 실행으로 시작합니다.
+원시 근거를 보존하므로 실제 관찰과 대조해 사후 보정할 수 있지만, 자동 수량 추정은 하지 않습니다.
+정의상 GSR 성공은 **한 개 이상 목적지 도착**이며, DR에는 실제 도착 개수가 필요합니다.
+
+실행 폴더에는 다음 파일을 저장합니다. 기존 결과 파일은 덮어쓰지 않습니다.
+
+| 파일 | 내용 |
+|---|---|
+| `scale_samples.jsonl` | 원시 HID·단위·상태·시각·시도 ID·기준/사후 구분 |
+| `delivery_events.jsonl` | 설정·성공 정의·기준값·닫힘 송신/ACK·사후값·판정·오류·시작/종료 |
+| `delivery_summary.json` | 실행 확인/미확정/미실행 수, 도착 감지/미감지/보류 수, 잠정 감지율 |
+
+`delivered_count`, 검증된 GSR/DR는 `null`입니다. 실행 미확정 또는 실행 후 보류가 하나라도
+있으면 잠정 감지율도 미확정으로 남깁니다. 로그는 행마다 flush하며 전원 손실까지 보장하지 않습니다.
+
+### 로봇 루프 연결
+
+수거함을 올린 높이에 맞춰 기존 릴리즈 자세를 확인하거나 다시 티칭한 뒤 실행합니다.
+예비 설정에 1g 직접 비교가 지정되어 있습니다. 네 검출기는 같은 경로를 사용합니다.
+
+```bash
+python run.py --config configs/scale_pilot.yaml --grasp-detector foundgrasp
+```
+
+`scale_pilot.positive_detection: first_increase`는 **목적지 수거함이 저울 위에 있고,
+도착한 물체가 수거함에 남는다**는 조건에서 사용합니다. `threshold_rule: direct`에서는 측정 증가량이
+`min_increase_g` 이상인 첫 유효 보고를 받으면 도착으로 판정합니다. 이 양성 판정에는
+ZERO/STABLE 상태나 수렴을 요구하지 않고, 튕겨 나감도 검사하지 않습니다. 해당 근거와
+판정 모드를 로그에 남깁니다. 첫 보고에 증가가 없으면 바로 실패 처리하지 않고 계속 측정합니다.
+`--set scale_pilot.positive_detection=stable`로 사후에도 안정값을 기다릴 수 있습니다.
+
+사전 기준 무게와 증가가 없는 사후 측정에는 `scale_pilot.stability`의 새 안정 보고 **2개**,
+관측 구간 **1초 이상**, 변동 **2g 이내** 조건을 적용합니다. 두 보고 간격이 1초 미만이면
+추가 보고를 기다립니다. 기존 3개 조건은 `--set scale_pilot.stability.min_samples=3`입니다.
+`timeout_s`는 최대 대기 한도여서 줄여도 정상 계량이 빨라지지 않습니다.
+수동 점검 도구는 기존 안정 판정과 3개 표본을 기본으로 사용합니다.
+로봇 없이 같은 기준으로 시험하려면 위의 `--min-increase-g 1 --threshold-rule direct` 명령을
+사용합니다. 이전 실행 명령에 `--set scale_pilot.min_increase_g=5`가 남아 있으면 설정을 덮어쓰므로
+제거하거나 `=1`로 바꿉니다. 임계값과 비교 방식은 세션·시도·요약 로그에 보존합니다.
+
+최종 놓는 위치·높이·방향은 `default.yaml`의 `drop.joints_deg`가 결정합니다.
+`drop.via_height_m`과 `drop.min_transfer_height_m`은 이송 경유 높이이며 최종 놓는 높이는
+바꾸지 않습니다. 현재 Z만 조절하는 설정은 없으므로, 자세를 바꾸려면 xArm Studio에서
+목표 자세를 맞춘 뒤 `python scripts/teach_drop.py --config configs/default.yaml`로 저장합니다.
+
+`scale_pilot.overlap_measurements: true`이면 자동 실행에서 사후 측정과 다음 촬영·추론·계획을
+병행합니다. 이전 사후 판정을 회수한 뒤 새 사전 측정을 시작하고, 로봇은 파지점으로 접근합니다.
+**집게를 닫기 직전에 사전 측정 완료를 확인**하며, 완료되지 않았을 때만 남은 시간을 기다립니다.
+시도마다 기준 무게를 새로 측정하고, 하나의 저울에서 이전 사후 값과 다음 기준값을 순서대로 읽습니다.
+저울 worker에서는 로봇·카메라 SDK를 호출하지 않습니다. 로그의 시도 ID와 측정 시각으로
+병행 구간을 확인할 수 있고, 사이클 출력에는 `저울 사전/이전 사후 잔여 대기`가 표시됩니다.
+`--set scale_pilot.overlap_measurements=false` 또는 `--confirm`에서는 순차 측정합니다.
+홈 복귀 후 경과 시간은 다음 촬영의 0.3초 안정화 대기에 포함합니다.
+닫힘 직전 상태 검사를 통과한 뒤 **실제 close 송신 직전** 요청을 기록하며, ACK가 확인되면
+실행 시도로 집계합니다. ACK 없는 송신은 실행 미확정, 명령 재전송은 같은 시도입니다.
+닫기 전 경로 재선정·후보 없음은 분모에 넣지 않습니다. 실행 후 오류/중단은 보류로 보존하고,
+위험한 모션 abort 뒤 측정을 위한 추가 이동을 하지 않습니다. `--dry-run`에서는 저울도 연결하지 않습니다.
+
+`outputs/<시각>_<방법>_scale/`에 저울 로그와 함께 기존 manifest·RGB-D·후보를 저장합니다.
+선택 자세·폭·삽입 깊이·입력 파일 연결도 시도에 기록합니다. 기존 `success` 통계는 이송 완료이며
+저울 감지와 별도입니다. 잠정 도착 감지율이 자동 판정 예비 결과이고 논문 GSR은 아직 아닙니다.
+저울 결과는 기존 후보 선정·재시도 정책을 바꾸지 않습니다. 본 실험의 episode 종료 조건은 미확정입니다.
+기존 택타임에는 사후 홈 복귀/계량이 포함되지 않으므로 전체 실험 시간 대신 사용하지 마세요.
+계량·재시도·오류가 포함된 시작/종료 시각은 세션 로그에 남습니다.
+
+### 하드웨어 없이 재생
+
+```bash
+python scripts/check_delivery.py --min-increase-g 5 \
+  --replay outputs/delivery/<실행>/scale_samples.jsonl --outdir outputs/delivery_replay
+python -m pytest tests/test_delivery.py tests/test_check_delivery.py tests/test_cycle_replanning.py -q
+```
+
+재생은 연속 안정 구간을 기준/사후 쌍으로 사용하는 **계량 로직 시험**입니다. 실제 시도 경계를
+복원하는 기능이 아니며, 원래 로봇 시도 결과는 `delivery_events.jsonl`에서 확인합니다.
+저장된 안정 설정을 사용하고 CLI 옵션으로 덮어쓸 수 있습니다. 불완전한 로그는 거부합니다.
+
+## DYMO M25 저울
+
+`efg/scale.py`는 Linux의 DYMO M25 (`0922:8009`)를 읽는 독립 wrapper입니다.
+Python 3.10 이상과 표준 라이브러리만 사용합니다. 로봇·그리퍼·카메라를 연결하지 않으며
+저울에 영점·HOLD·전원 명령을 보내지 않습니다. 물체 개수나 파지 성공은 판정하지 않습니다.
+
+### USB 보고 주기 실측
+
+`scripts/check_scale_rate.py`는 로봇을 연결하지 않고 원시 보고 간격을 측정합니다.
+기본 실행은 읽기 전용이며 안정 판정의 대기 없이 연속 수신합니다.
+
+```bash
+python scripts/check_scale_rate.py --seconds 10
+```
+
+HID `GET_IDLE`/`SET_IDLE` 지원 여부와 반복 보고 주기를 시험하려면 로봇 실험을 정지하고
+저울 전원을 켠 뒤 다음을 실행합니다. 기존 hidraw 읽기 권한과 별도로 USB 제어 전송에는
+USB 장치 노드의 읽기/쓰기 권한이 필요하므로 이 진단만 관리자 권한으로 실행합니다.
+M25의 HID 드라이버가 인터페이스를 사용 중이면 관리자 권한에서도 `Device or resource busy`가
+발생합니다. 아래 독점 모드는 진단 동안 해당 저울의 인터페이스만 분리해 입력과 제어를 함께
+읽고, 종료 시 원래 드라이버를 다시 연결합니다. 다른 저울 프로그램도 종료하세요.
+권한 규칙은 영구 변경하지 않습니다.
+
+```bash
+sudo python3 scripts/check_scale_rate.py --exclusive-usb --seconds 10 --idle-ms 100 --idle-ms 20
+```
+
+원래 설정 → 100ms 요청 → 20ms 요청 → 원래 설정 복원 순서로 각 10초 수집합니다.
+각 단계에서 같은 물체를 올렸다 내리며 정지 구간도 남깁니다. 최초 `GET_IDLE`이 실패하면
+idle 설정을 변경하지 않습니다. 변경 이후 오류나 Ctrl+C/SIGTERM에도 원래 설정의 복원과 읽기
+확인을 시도하며, 복원 실패는 오류로 남깁니다. 이 읽기 확인은 드라이버 재연결 전이며, 재연결 시
+OS가 자체 idle 기본값을 적용할 수 있습니다. 정상 종료 외 강제 종료나 전원 단절까지
+복원을 보장하지는 않습니다. `--inspect-idle`은 현재 idle을 읽고 원래 상태에서만 수집합니다.
+
+원시 보고·요청/읽기 값·복원 결과는 `outputs/scale_rate/<시각>/events.jsonl`,
+단계별 간격 중앙값·p95·동일 보고 수·무게 변화 수는 `summary.json`에 저장합니다.
+무게가 없는 보고는 별도로 셉니다. 동일 값의 반복 보고가 빨라져도 실제 센서 갱신이나
+물체 도착 반응이 빨라졌다는 뜻은 아닙니다. 접촉 시각을 외부에서 기록하지 않으므로
+물리 반응 지연은 `null`로 남깁니다. 실험의 안정 판정 조건은 이 도구가 변경하지 않습니다.
+
+HID idle은 4ms 단위이며 `0`은 변화가 있을 때만 보고하라는 의미입니다. 지원 여부와
+효과는 장치 실측으로 확인해야 합니다. 정의는
+[USB HID 1.11 §7.2.3–7.2.4](https://www.usb.org/sites/default/files/hid1_11.pdf)를 따릅니다.
+
+### 연결과 점검
+
+```bash
+python scripts/check_scale.py --list
+```
+
+`읽기=권한 필요`이면 다음 명령을 최초 한 번 실행합니다. 관리자 암호는 사용자
+터미널에서 입력합니다. 현재 계정은 `plugdev` 그룹에 속해 있습니다.
+
+```bash
+sudo bash scripts/setup_dymo_permissions.sh
+python scripts/check_scale.py --seconds 30
+python scripts/check_scale.py --stable --timeout 10
+```
+
+설정 스크립트는 `configs/udev/70-dymo-m25.rules`를 설치하고, 연결된 DYMO에만
+규칙을 다시 적용합니다. 해당 모델의 HID 장치에 `plugdev` 그룹 읽기 권한(`0640`)을
+부여합니다. 다른 컴퓨터에서는 실행 계정의 `plugdev` 가입 여부도 확인하세요.
+USB 재연결로 `/dev/hidrawN` 번호가 바뀌어도 VID/PID로 다시 찾습니다.
+동일 모델이 여러 대면 `--device /dev/hidrawN`으로 선택해야 합니다.
+실행 중 단절되면 오류로 종료하며 자동 재연결하지 않습니다.
+
+### 안정 무게와 상태
+
+`--stable`은 기본적으로 **1초 이상, 최소 3표본, 최대-최소 차이 2g 이하,
+연속 수신 간격 1.5초 이하**인 구간의 중앙값을 반환합니다. 연결된 M25의 실측 보고
+주기는 약 1초로, 최소 3표본을 모으는 구간은 약 2초가 됩니다. 저울 상태도 ZERO/STABLE이어야
+합니다. 움직임·오류·단위 변경·긴 수신 공백이 있으면 구간을 새로 수집합니다.
+음수(UNDER_ZERO)는 음수로 표시·기록하지만 안정 기준값으로 채택하지 않습니다.
+FAULT/OVERLOAD/CALIBRATION_REQUIRED/ZERO_REQUIRED의 무게는 `null`로 기록합니다.
+실장치에서 관측된 단위 누락 보고(`030200000000`)도 `unit_unavailable`, 무게 `null`로
+보존하고 안정 구간을 초기화합니다. 이전 보고의 단위를 가져와서 추정하지 않습니다.
+
+**자동 꺼짐:** [M10/M25 공식 설명서](https://download.dymo.com/dymo/user-guides/Scales/M10_M25_UserGuide_en-US.pdf)는
+3분 동안 사용하지 않으면 자동 종료한다고 명시하며 해제 절차는 안내하지 않습니다.
+2026-11-20 실장치 시험에서 LCD가 꺼진 동안 위 단위 누락 보고가 반복됐고, 사용자가
+전원을 다시 켠 뒤 정상 ZERO 보고가 복구되었습니다. 단위 누락만으로 전원 상태를
+확정하지는 않습니다. USB 읽기를 계속하는 것만으로 꺼짐 방지가 보장되지는 않습니다.
+시험 중 꺼졌다면 진행 중인 판정은 보류하고 **새 실행에서 기준 무게를 다시 측정**하세요.
+물체를 올린 채 켜면 그 하중을 영점으로 삼을 수 있어 이전 기준과 비교하면 안 됩니다.
+
+M25/M10의 단위 버튼을 외부 회로로 2분마다 누르는
+[Adafruit 구현 사례](https://learn.adafruit.com/data-logging-iot-weight-scale/code-walkthrough)는
+있으나 하드웨어 개조가 필요하며 현재 wrapper에 포함하지 않습니다. 단위 전환은 판정에도
+영향을 주므로 측정 구간 밖에서 수행하고 같은 단위로 복귀한 뒤 안정값을 다시 얻어야 합니다.
+
+```bash
+python scripts/check_scale.py --stable --timeout 15 \
+  --window-s 2 --tolerance-g 2 --min-samples 5 --max-gap-s 1.5
+```
+
+위 기본값은 점검용 안정 조건이며 정확도·물체 검출·성공 판정의 확정 임계값이 아닙니다.
+표본은 호스트 수신 시각으로 기록하며 저울 내부 측정 시각을 제공하지 않습니다.
+`read_stable()` 시작 시 이전에 쌓인 HID 입력을 비우고 새 구간을 수집하지만,
+저울 자체의 HOLD는 감지할 수 없으므로 본체에서 해제해야 합니다.
+안정값 대기 한도는 `--timeout`, 연속 점검의 보고 수신 한도는 `--read-timeout`입니다.
+
+M25는 표시 증분 2g, 최대 하중 11kg이며 표시 증분과 정확도는 다릅니다.
+수거함을 포함한 실제 하중과 반복 투입 후 안정화 시간을 확인하세요.
+장치 상태·조작 조건은 [DYMO 설명서](https://download.dymo.com/dymo/user-guides/Scales/M10_M25_UserGuide_en-US.pdf),
+프로토콜은 [USB HID POS 1.02](https://www.usb.org/sites/default/files/pos1_02.pdf)의
+4절과 6.2.4절을 기준으로 합니다. g·kg·mg·oz·lb를 g으로 변환하며 지원하지 않는
+단위나 잘못된 보고를 0g으로 대체하지 않습니다.
+
+### Python API
+
+```python
+from efg.scale import DymoScale, StabilityConfig
+
+with DymoScale() as scale:
+    sample = scale.read(timeout_s=2)
+    print(sample.weight_g, sample.status.name, sample.raw_hex)
+    stable = scale.read_stable(timeout_s=10, config=StabilityConfig())
+    print(stable.weight_g, stable.spread_g, stable.samples)
+```
+
+`ScaleTimeout`, `ScaleDisconnected`, `ScalePermissionError`, `ScaleProtocolError`로
+대기 초과·단절·권한·형식 오류를 구분합니다. 모두 `ScaleError`의 하위 클래스입니다.
+
+### 원시 로그와 하드웨어 없는 재생
+
+실장치 점검은 기본적으로 `outputs/scale/<시각>.jsonl`에 저장합니다.
+`--log PATH`로 지정할 수 있으며 기존 파일은 덮어쓰지 않습니다. 첫 행에는 장치 정보,
+HID descriptor 해시, 안정 조건과 시각을, 이후에는 원시 6바이트·단위·상태·g 변환값·
+UTC/monotonic 수신 시각을 기록합니다. 오류와 종료 사유도 보존합니다.
+각 행을 flush하지만 전원 손실에 대한 디스크 영속성을 보장하지는 않습니다.
+
+```bash
+# 합성 예제로 먼저 확인 (실측 자료 아님)
+python scripts/check_scale.py --replay tests/data/dymo_m25_synthetic.jsonl
+# 저장한 실측 파일의 첫 안정값 재계산
+python scripts/check_scale.py --replay outputs/scale/측정파일.jsonl --stable
+python -m pytest tests/test_scale.py -q
+```
+
+재생은 저장된 원시 바이트를 다시 해석하고, 원래 시간 간격과 안정 설정을 사용해
+대기 없이 계산합니다. CLI 안정 옵션으로 설정을 덮어쓸 수 있습니다. 기본 재생 범위는
+파일 전체이며 `--seconds`로 제한할 수 있습니다. 실측 수신 공백과 단절도 재현합니다.
+잘못된 JSON·시간 역행·손상된 보고는 거부합니다. 종료 행이 없는 파일은 중단된 로그로
+표시하며 `ReplayScale.complete`가 `False`입니다. 앞부분의 안정값을 얻었더라도 전체
+기록이 완료된 것은 아닙니다. 정상 재생 끝은 `ReplayFinished`로 구분합니다.

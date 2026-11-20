@@ -404,6 +404,47 @@ def test_close_bad_initial_status_never_sends_close(monkeypatch, status):
     fake.stop.assert_called_once()
 
 
+def test_close_observer_runs_at_send_and_records_retransmission(monkeypatch, release_clock):
+    ctl, fake = make_ctl(monkeypatch, pos=1000, drop_first_n=1)
+    fake.close_stop_at = 300
+    events = []
+
+    def observe(event, acknowledged=None):
+        events.append((event, acknowledged, len(fake.sent)))
+
+    assert ctl.grip(on_command=observe) == (True, 30.)
+    assert events == [('requested', None, 0), ('acknowledged', True, 1),
+                      ('requested', None, 1), ('acknowledged', True, 2)]
+
+
+def test_close_observer_never_fires_for_preclose_fault(monkeypatch):
+    ctl, fake = make_ctl(monkeypatch)
+    callback = Mock()
+    monkeypatch.setattr(fake, 'read_status', lambda: None)
+    with pytest.raises(RuntimeError, match='시작 상태 오류'):
+        ctl.grip(on_command=callback)
+    callback.assert_not_called()
+    assert fake.sent == []
+
+
+def test_close_transport_exception_keeps_request_without_fake_ack(monkeypatch):
+    ctl, fake = make_ctl(monkeypatch)
+    callback = Mock()
+    fake.stop = Mock(wraps=fake.stop)
+    monkeypatch.setattr(ctl, '_cmd_close', Mock(side_effect=OSError('link lost')))
+    with pytest.raises(OSError, match='link lost'):
+        ctl.grip(on_command=callback)
+    callback.assert_called_once_with('requested')
+    fake.stop.assert_called_once()
+
+
+def test_close_logging_failure_prevents_send(monkeypatch):
+    ctl, fake = make_ctl(monkeypatch)
+    with pytest.raises(OSError, match='disk full'):
+        ctl.grip(on_command=Mock(side_effect=OSError('disk full')))
+    assert fake.sent == []
+
+
 @pytest.mark.parametrize("invert", [False, True])
 def test_release_returns_before_fully_open_and_leaves_opening_active(monkeypatch, release_clock, invert):
     # Keep this early-return scenario independent of the production default:
