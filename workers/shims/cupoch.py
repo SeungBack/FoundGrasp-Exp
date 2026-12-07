@@ -6,7 +6,7 @@
   np.array(scene_cloud.points.cpu())
 
 cupoch 휠이 RTX 5090(sm_120)용 커널을 포함하지 않아 GPU에서 실패할 때만 워커의
-PYTHONPATH 앞에 둔다 (configs/default.yaml detector.<rngnet|hggd>.pythonpath).
+PYTHONPATH 앞에 둔다 (configs/base.yaml detector.<rngnet|hggd>.pythonpath).
 voxel_down_sample 은 cupoch/Open3D 와 같은 정의: voxel 격자(최소 경계 기준)마다 점 평균.
 """
 from types import SimpleNamespace

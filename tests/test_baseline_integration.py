@@ -32,9 +32,9 @@ def frame():
 def test_detector_switch_preserves_shared_execution_and_builds_worker(monkeypatch, name):
     import efg.detectors.worker as workers
     args = add_config_args(argparse.ArgumentParser()).parse_args([
-        '--config', 'configs/benchmark.yaml', '--grasp-detector', name])
+        '--config', 'configs/base.yaml', '--grasp-detector', name])
     cfg = config_from_args(args)
-    reference = load_config('configs/benchmark.yaml')
+    reference = load_config('configs/base.yaml')
     for section in ('robot', 'drop', 'gripper', 'calib', 'selection', 'retry', 'postprocess'):
         assert cfg[section] == reference[section]
     factory = Mock()
@@ -45,7 +45,7 @@ def test_detector_switch_preserves_shared_execution_and_builds_worker(monkeypatc
 
 def test_camera_pose_is_required_only_by_declared_backend_and_recorded(tmp_path):
     rgb, depth, K, T = frame()
-    cfg = load_config('configs/benchmark.yaml', ['detector.name=gfla'])
+    cfg = load_config('configs/base.yaml', ['detector.name=gfla'])
     det = Mock(requires_camera_pose=True, last_inference_ms=3.)
     det.detect.return_value = import_grasp_group()()
     with pytest.raises(ValueError, match='requires capture-time'):
@@ -145,7 +145,7 @@ serve(args.work_dir, predict, poll_interval=.005)
 
 
 def test_manifest_discloses_additional_calibration_and_native_width_policy(tmp_path):
-    cfg = load_config('configs/benchmark.yaml', ['detector.name=gfla'])
+    cfg = load_config('configs/base.yaml', ['detector.name=gfla'])
     weights = tmp_path / 'weights.pth'
     weights.write_bytes(b'test weights')
     cfg['detector']['gfla']['args'] = ['--checkpoint', str(weights)]
@@ -180,7 +180,7 @@ def test_foundgrasp_manifest_records_loaded_recipe_and_native_sources(monkeypatc
     checkpoint.write_bytes(b'model')
     refiner = tmp_path / 'refiner.pt'
     refiner.write_bytes(b'refiner')
-    cfg = load_config('configs/benchmark.yaml', ['detector.name=foundgrasp'])
+    cfg = load_config('configs/base.yaml', ['detector.name=foundgrasp'])
     cfg['detector']['foundgrasp'].update(config=str(config), checkpoint=str(checkpoint))
     cfg['detector']['foundgrasp']['refiner']['weights'] = str(refiner)
     # Simulate merged runtime defaults and a shell override absent from YAML.
@@ -231,7 +231,7 @@ def test_live_pose_aware_startup_homes_before_warmup_and_gripper(
         monkeypatch, tmp_path, stop_during_warmup):
     from efg import demo, gripper as gripper_module
 
-    cfg = load_config()
+    cfg = load_config(overrides=['scale_pilot.enabled=false', 'drop.height_offset_mm=0'])
     cfg['output'].update(dir=str(tmp_path), save_cycles=False)
     cfg['scan_roi_px'] = [1, 1, 3, 3]
     rgb, depth, K, T_flange = frame()

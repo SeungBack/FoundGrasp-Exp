@@ -2,7 +2,7 @@
 
 legacy: FoundGrasp 독립 detect() 출력에는 추가 공유 충돌 검사를 적용하지 않는다.
 common: FoundGrasp / AnyGrasp / GFLA / RNGNet에 동일한 공유 충돌 검사를 적용한다.
-FoundGrasp 출력 폭은 그대로 실행하고 비교군에는 실행 개방 마진을 곱한다.
+모든 검출기의 최종 출력 폭에 공통 실행 개방 마진을 곱한다.
 방법 내부의 폭 보정(GFLA +16mm 등)은 워커 메타데이터에 기록한다.
 
   입력  ROI 밖 depth = 0 (전 방법 동일 입력. 비교군 점군 계열의 workspace crop 과 같은 의미)
@@ -10,7 +10,7 @@ FoundGrasp 출력 폭은 그대로 실행하고 비교군에는 실행 개방 �
   2) 공유 충돌필터  ModelFreeCollisionDetector(voxel 0.01, approach 0.05, thresh 0.01),
                    장면 점군은 마스킹 전 전체 depth (ROI 밖 박스 벽도 장애물로 본다)
   3) score 내림차순 정렬 → (호출자) ROI 투영 필터 → 선정(기하·IK, 순위 순)
-  실행  FoundGrasp는 min(width, max_open_m); 나머지는 open_multiplier 마진 적용
+  실행  min(최종 width × open_multiplier, 실측 그리퍼 stroke); 후보 폭 한계와 별도
 """
 import numpy as np
 
@@ -123,10 +123,14 @@ def shared_filter(gg, depth_full, K, cfg):
     return gg, counts
 
 
-def open_width_m(raw_width_m, cfg):
-    """Apply execution margin once to AnyGrasp/baselines, never twice to FoundGrasp."""
+def open_width_m(final_width_m, cfg):
+    """Expand every detector's final output once, up to the physical stroke.
+
+    max_open_m filters detector candidates; it must not remove the execution
+    margin (100 mm final width -> 120 mm opening on the current gripper).
+    Perception-only configs without a gripper retain their configured cap.
+    """
     pp = cfg["postprocess"]
-    multiplier = (1.0 if cfg.get("detector", {}).get("name") == "foundgrasp"
-                  else float(pp.get("open_multiplier", 1.2)))
-    return float(min(multiplier * float(raw_width_m),
-                     float(pp["max_open_m"])))
+    multiplier = float(pp.get("open_multiplier", 1.2))
+    limit = float(cfg.get("gripper", {}).get("stroke_mm", pp["max_open_m"] * 1000)) / 1000
+    return float(min(multiplier * float(final_width_m), limit))

@@ -3,10 +3,10 @@
   3D (base 좌표계, Z-up)
     world/robot/<link>     xArm7 메쉬 (MJCF 기구학, 로봇 관절각 폴링으로 실시간 갱신)
     world/robot/tcp        그리퍼 근사 형상 (본체·핑거 박스, 개방 폭 반영)
-    world/camera           스캔 시 카메라 자세 · 점군 · 그립 후보(점수 색) · 선정 그립
+    world/camera           스캔 시 카메라 자세 · 점군
     world/live_clouds      이동 중 최신 N개 프레임 (프레임별 카메라 자세, 시각화 전용)
-    world/targets          선정 그립의 pre-grasp / grasp TCP 목표 축
-  2D  world/camera/image   컬러 + ROI + 후보 투영
+    world/camera/grasps    필터 통과 후보와 최종 선정 TOP 1 (동일 검출 기하)
+  2D  world/camera/image   컬러 + ROI + 동일 후보 투영
   status / log / metrics    동작 단계, 실측 개방 폭, 검출 시간·후보 수 (성공 판정 미표시)
 타임라인: elapsed(실행 후 경과 시간). 모든 기록 스레드가 같은 시간축을 쓴다.
 
@@ -32,14 +32,11 @@ import numpy as np
 from .config import get
 from .postprocess import backproject
 from .se3 import xarm_pose_to_se3
-from .viz import gripper_segments_3d, score_colors, display_candidate_indices
+from .viz import gripper_segments_3d, score_colors
 
 APP_ID = "exp_foundgrasp"
-MAX_CANDIDATES = 50            # 3D/2D에 그릴 후보 수 (순위 상위, 겹침 허용)
 POINT_STRIDE = 2                # 점군 픽셀 간격
 COL_SELECTED = (65, 215, 255)
-
-
 
 def _port_open(port):
     try:
@@ -85,10 +82,6 @@ def _ensure_web_viewer(grpc, web, log_path, memory_limit):
     raise RuntimeError(f"rerun 고정 포트 서버 시작 실패 ({web}/{grpc}). 로그: {log_path}")
 
 
-def _segments(gg, n, width=None):
-    return [gripper_segments_3d(gg[i], width).reshape(4, 2, 3) for i in range(n)]
-
-
 def _project_segments(seg, K):
     p = np.asarray(seg).reshape(-1, 3)
     if not np.isfinite(p).all() or np.any(p[:, 2] <= 0):
@@ -119,7 +112,6 @@ class RerunViz:
         self._score_text = "No candidates"
         self._epoch = time.monotonic()
         self._cycle = 0
-        self._scan_K = None
         tcp = get(cfg, "robot.tcp_offset_mm_deg")
         if tcp is not None:
             tcp = np.asarray(tcp, dtype=float).copy()
@@ -133,6 +125,13 @@ class RerunViz:
         self._tip_length_m = float(get(cfg, "gripper.tip_length_mm", 80.)) / 1000
         if not np.isfinite(self._tip_length_m) or self._tip_length_m <= 0:
             raise ValueError("gripper.tip_length_mm는 유한한 양수여야 합니다")
+        self._finger_dimensions = {}
+        for name, default_mm in (("finger_width", 25.), ("finger_thickness", 6.),
+                                 ("pad_thickness", 1.), ("stroke", 120.)):
+            value_m = float(get(cfg, f"gripper.{name}_mm", default_mm)) / 1000
+            if not np.isfinite(value_m) or value_m <= 0:
+                raise ValueError(f"gripper.{name}_mm는 유한한 양수여야 합니다")
+            self._finger_dimensions[f"{name}_m"] = value_m
         if not get(cfg, "rerun.enabled", True):
             return
         import rerun as rr
@@ -208,14 +207,14 @@ class RerunViz:
         self._log_gripper_shape()
 
     def _log_gripper_shape(self):
-        """그리퍼 근사 (TCP 좌표계: z=접근, y=개폐). KORAS 2FPA + 플렉스 팁 대략 치수."""
+        """강성 핑거·안쪽 고무 패드 근사 (TCP 좌표계: z=접근, y=개폐)."""
         rr = self.rr
         self._stamp()
         tcp_z = float(self._tcp_offset[2, 3])
-        geometry = (tcp_z, self._tip_length_m)
+        geometry = (tcp_z, self._tip_length_m, tuple(self._finger_dimensions.items()))
         if self._gripper_mesh_tcp != geometry:
             from .gripper_visual import gripper_parts
-            for name, mesh, color in gripper_parts(tcp_z, self._tip_length_m):
+            for name, mesh, color in gripper_parts(tcp_z, self._tip_length_m, **self._finger_dimensions):
                 rr.log(f"world/robot/tcp/gripper/{name}", rr.Mesh3D(
                     vertex_positions=mesh.vertices, triangle_indices=mesh.faces,
                     vertex_normals=mesh.vertex_normals, albedo_factor=[c/255 for c in color]))
@@ -234,10 +233,15 @@ class RerunViz:
 
     def log_stage(self, stage):
         self._stage = stage
+        if self.rr is not None and stage in ('Returning for replanning', 'Stopped'):
+            self._stamp()
+            for path in ('world/targets', 'world/camera/grasps', 'world/camera/image/grasps'):
+                self.rr.log(path, self.rr.Clear(recursive=True))
+            self._score_text = 'No active target'
         self._log_status()
 
 
-    def log_robot(self, q_rad, T_flange_tcp=None):
+    def log_robot(self, q_rad, T_flange_tcp=None, *, T_base_tcp=None):
         if self.rr is None:
             return
         rr = self.rr
@@ -250,7 +254,12 @@ class RerunViz:
         poses = self.model.link_poses(q_rad)
         for name, T in poses:
             rr.log(f"world/robot/{name}", rr.Transform3D(translation=T[:3, 3], mat3x3=T[:3, :3]))
-        T_tcp = poses[-1][1] @ self._tcp_offset
+        # Links use the nominal display model; the live tool uses the cached
+        # controller TCP. Do not apply the tool offset again to that report.
+        T_tcp = (poses[-1][1] @ self._tcp_offset if T_base_tcp is None
+                 else np.asarray(T_base_tcp, dtype=float))
+        if T_tcp.shape != (4, 4) or not np.isfinite(T_tcp).all():
+            raise ValueError('로봇 시각화 TCP는 유한한 4x4 자세여야 합니다')
         rr.log("world/robot/tcp", rr.Transform3D(translation=T_tcp[:3, 3], mat3x3=T_tcp[:3, :3]))
 
     def set_gripper_open(self, width_m):
@@ -278,9 +287,18 @@ class RerunViz:
             while not self._stop.is_set():
                 try:
                     if not robot.arm.connected:
-                        raise RuntimeError("로봇 연결 끊김")
+                        raise RuntimeError("Robot disconnected")
                     q = list(robot.arm.angles)[:7]
-                    self.log_robot(q, robot.T_flange_tcp)
+                    reported = getattr(robot.arm, 'position', None)
+                    T_tcp = None
+                    if reported is not None:
+                        pose = np.asarray(reported, dtype=float).copy()
+                        if pose.shape != (6,) or not np.isfinite(pose).all():
+                            raise ValueError('Cached robot TCP must contain six finite values')
+                        if not getattr(robot.arm, 'default_is_radian', True):
+                            pose[3:] = np.radians(pose[3:])
+                        T_tcp = xarm_pose_to_se3(pose)
+                    self.log_robot(q, robot.T_flange_tcp, T_base_tcp=T_tcp)
                     if gripper is not None:
                         reading = gripper.visual_status
                         if reading is not None and reading[1] != last_gripper_stamp:
@@ -293,14 +311,15 @@ class RerunViz:
                             self._width_text = f"Measured opening: **{reading[0]*1000:.1f} mm** · {age:.1f}s ago"
                             self._log_status()
                     if last_error is not None:
-                        self.log_text("로봇 자세 시각화 갱신 복구")
+                        self.log_text("Robot pose visualization resumed")
                     last_error = None
                 except Exception as exc:
-                    message = f"로봇 자세 시각화 갱신 실패: {type(exc).__name__}: {exc}"
+                    message = f"Robot pose visualization update failed: {type(exc).__name__}: {exc}"
                     if message != last_error:
                         print(message, flush=True)
                         try:
-                            self.log_text(message, level="WARN")
+                            self.log_text(f'Robot pose visualization update failed: {type(exc).__name__}; '
+                                          'see terminal for details', level="WARN")
                         except Exception:
                             pass  # 시각화 오류가 로봇 제어를 중단하지 않게 한다.
                     last_error = message
@@ -330,7 +349,8 @@ class RerunViz:
                 print(f"라이브 점군 정리 실패: {cleanup_error}", flush=True)
             message = f"라이브 점군 시작 실패: {exc}"
             print(message, flush=True)
-            self.log_text(message, level="WARN")
+            self.log_text(f'Live point cloud startup failed: {type(exc).__name__}; '
+                          'see terminal for details', level="WARN")
             return
         self._live_cloud_stream = stream
         row("라이브 점군", f"최근 {self._live_cloud_history}프레임 · "
@@ -377,7 +397,6 @@ class RerunViz:
         rr = self.rr
         self._stamp()
         H, W = depth_m.shape
-        self._scan_K = np.asarray(K).copy()
         rr.log("world/camera", rr.Transform3D(translation=T_base_cam[:3, 3],
                                               mat3x3=T_base_cam[:3, :3]))
         rr.log("world/camera/image", rr.Pinhole(image_from_camera=K, width=W, height=H,
@@ -402,78 +421,75 @@ class RerunViz:
             rr.log(p, rr.Clear(recursive=True))
 
     def log_candidates(self, gg, K, counts=None, detect_ms=None):
+        """Record detector statistics, never draw unchecked candidate poses."""
         if self.rr is None:
             return
         rr = self.rr
         self._stamp()
-        limit = int(get(self.cfg, "rerun.max_candidates", MAX_CANDIDATES))
-        order = display_candidate_indices(gg, limit)
-        shown_scores = np.asarray(gg.scores)[order]
-        cols = score_colors(shown_scores)
-        for rank in range(len(order)-1, -1, -1):
-            i = int(order[rank])
-            seg = _segments(gg[i:i+1], 1)[0]
-            name = "top1" if rank == 0 else f"candidates/{rank+1:02d}"
-            color = cols[rank]
-            radius = rr.Radius.ui_points(4.0) if rank == 0 else .0013
-            label = f"TOP 1 · {float(gg.scores[i]):.3f}" if rank == 0 else None
-            rr.log(f"world/camera/grasps/{name}", rr.LineStrips3D(
-                list(seg), colors=color, radii=radius))
-            if rank == 0:
-                anchor = seg[-1, 1] - np.asarray(gg[i].rotation_matrix)[:, 0]*.035
-                rr.log("world/camera/grasps/top1/leader", rr.LineStrips3D(
-                    [[seg[-1, 1], anchor]], colors=[255,255,255], radii=rr.Radius.ui_points(1.5)))
-                rr.log("world/camera/grasps/top1/label", rr.Points3D(
-                    [anchor], colors=[255,255,255], radii=rr.Radius.ui_points(4), labels=label))
-            uv = _project_segments(seg, K)
-            if uv is not None:
-                if rank == 0:
-                    rr.log(f"world/camera/image/grasps/{name}/halo", rr.LineStrips2D(
-                        list(uv), colors=[255,255,255], radii=6.5, draw_order=40))
-                    rr.log(f"world/camera/image/grasps/{name}/label", rr.Points2D(
-                        [uv[-1,1]+[12,-24]], colors=[255,255,255], radii=3,
-                        labels=label, draw_order=43))
-                rr.log(f"world/camera/image/grasps/{name}/outline", rr.LineStrips2D(
-                    list(uv), colors=[20,24,28], radii=4.5 if rank == 0 else 2.0,
-                    draw_order=41 if rank == 0 else 0))
-                rr.log(f"world/camera/image/grasps/{name}/color", rr.LineStrips2D(
-                    list(uv), colors=color, radii=3.5 if rank == 0 else 1.2,
-                    draw_order=42 if rank == 0 else 1))
-        if len(gg):
-            self._score_text = (f"RdYlGn: red {min(shown_scores):.3f} → yellow → green {max(shown_scores):.3f}"
-                                f" · {len(order)}/{len(gg)} shown\n\nBold = top 1 · cyan = selected")
-        else:
-            self._score_text = "No candidates"
+        for path in ('world/camera/grasps', 'world/camera/image/grasps', 'world/targets'):
+            rr.log(path, rr.Clear(recursive=True))
+        self._score_text = f'Checking {len(gg)} candidates' if len(gg) else 'No candidates'
         self._log_status()
         for k, v in (counts or {}).items():
             rr.log(f"metrics/candidates/{k}", rr.Scalars(float(v)))
         if detect_ms is not None:
             rr.log("metrics/detect_ms", rr.Scalars(float(detect_ms)))
 
-    def log_selected(self, gg_single, sel, K):
+    def log_selected(self, gg_remaining, sel, K):
+        """Show the selected grasp first, followed by remaining filtered candidates.
+
+        The caller removes already rejected score ranks. All symbols use the
+        original scan-camera grasp geometry; insertion-adjusted TCP geometry is
+        deliberately not mixed into this candidate view. Only sel has undergone
+        the robot checks, not every remaining candidate.
+        """
         if self.rr is None:
             return
         rr = self.rr
         self._stamp()
-        seg = _segments(gg_single, 1, width=sel.open_width_m)[0]
-        rr.log("world/camera/grasps/selected", rr.LineStrips3D(
-            list(seg), colors=COL_SELECTED, radii=0.002,
-            labels=f"SELECTED · {sel.score:.3f}"))
-        uv = _project_segments(seg, K)
-        if uv is not None:
-            rr.log("world/camera/image/grasps/selected", rr.LineStrips2D(
-                list(uv), colors=COL_SELECTED, radii=3.0, draw_order=20))
-        for name, T in (("pre", sel.T_tcp_pre), ("grasp", sel.T_tcp_grasp)):
-            rr.log(f"world/targets/{name}", rr.Transform3D(
-                translation=T[:3, 3], mat3x3=T[:3, :3]))
-            rr.log(f"world/targets/{name}", rr.TransformAxes3D(0.05)
-                   if hasattr(rr, "TransformAxes3D") else rr.Arrows3D(
-                       vectors=np.eye(3) * 0.05,
-                       origins=np.zeros((3, 3)), colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]]))
+        for path in ('world/targets', 'world/camera/grasps', 'world/camera/image/grasps'):
+            rr.log(path, rr.Clear(recursive=True))
+        count = min(len(gg_remaining), max(1, int(get(self.cfg, 'rerun.max_candidates', 50))))
+        if not count:
+            self._score_text = 'No candidates'
+            self._log_status()
+            return
+        scores = np.array([float(gg_remaining[i].score) for i in range(count)])
+        colors = score_colors(scores)
+        # Reuse the same four-segment grasp symbol as the saved camera image.
+        for i in range(count - 1, -1, -1):
+            g = gg_remaining[i]
+            selected = i == 0
+            name = 'top1' if selected else f'candidate_{i + 1:02d}'
+            path = f'world/camera/grasps/{name}'
+            path_2d = f'world/camera/image/grasps/{name}'
+            segments = gripper_segments_3d(g).reshape(-1, 2, 3)
+            color = COL_SELECTED if selected else colors[i]
+            rr.log(path, rr.LineStrips3D(
+                segments, colors=color, radii=rr.Radius.ui_points(3.5 if selected else 1.)))
+            uv = _project_segments(segments, K)
+            if uv is not None:
+                if selected:
+                    rr.log(path_2d + '/halo', rr.LineStrips2D(
+                        uv, colors=[250, 250, 250], radii=5., draw_order=49))
+                rr.log(path_2d, rr.LineStrips2D(
+                    uv, colors=color, radii=3. if selected else 1.,
+                    draw_order=50 if selected else 0))
+                if selected:
+                    rr.log(path_2d + '/label', rr.Points2D(
+                        [uv[-1, 1] + [10, -12]], colors=color,
+                        radii=2., labels='TOP 1', draw_order=51))
+            if selected:
+                rr.log(path + '/label', rr.Points3D(
+                    [g.translation], colors=color, radii=rr.Radius.ui_points(2), labels='TOP 1'))
+        checked = getattr(sel, 'pick_plan', None) is not None
+        check_text = 'motion checked' if checked else 'preview: motion unchecked'
+        self._score_text = (f'{count} filtered candidates | TOP 1: score {sel.score:.3f}'
+                            f' ({check_text})\n\nScore colors: {scores.min():.3f} - {scores.max():.3f}')
         if not self._has_gripper_feedback:
             self.set_gripper_open(sel.open_width_m)
             self._width_text = f"Preview opening (target): {sel.open_width_m*1000:.1f} mm"
-            self._log_status()
+        self._log_status()
 
     def log_outcome(self, gg_single, sel, outcome, reason=None):
         # 성공 판정은 신뢰도가 낮으므로 색/라벨/지표에 노출하지 않는다.

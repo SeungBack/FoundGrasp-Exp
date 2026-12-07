@@ -22,6 +22,10 @@ class _FirstIncrease(Exception):
         self.measurement = measurement
 
 
+class _ZeroBaselineRequested(Exception):
+    """Restart the fresh baseline window after one explicit zero request."""
+
+
 def _positive(value, name):
     if (isinstance(value, bool) or not isinstance(value, (int, float))
             or not math.isfinite(value) or value <= 0):
@@ -56,6 +60,16 @@ class DeliveryPilot:
         if source not in ('robot', 'manual'):
             raise ValueError("source must be 'robot' or 'manual'")
         self.source = source
+        self.required = settings.get('required', True)
+        if type(self.required) is not bool:
+            raise ValueError('scale_pilot.required must be a boolean')
+        self.unavailable_reason = None
+        self.auto_zero_under_zero = settings.get('auto_zero_under_zero', False)
+        if type(self.auto_zero_under_zero) is not bool:
+            raise ValueError('auto_zero_under_zero must be a boolean')
+        if reader is None and self.auto_zero_under_zero:
+            from .scale_zero import AutoZeroDymoScale
+            reader = AutoZeroDymoScale(settings.get('device'))
         self.reader = reader if reader is not None else DymoScale(settings.get('device'))
         self.outdir = Path(outdir)
         self._events = None
@@ -89,7 +103,13 @@ class DeliveryPilot:
                 raise FileExistsError(self.outdir / filename)
         self._events = (self.outdir / 'delivery_events.jsonl').open('x', encoding='utf-8')
         try:
-            self.reader.open()
+            try:
+                self.reader.open()
+            except ScaleError as exc:
+                if self.required:
+                    raise
+                self.reader.close()
+                self.unavailable_reason = str(exc)
             self._opened = True
             self._started_utc = utc_now()
             self._started_monotonic = self._now()
@@ -97,6 +117,8 @@ class DeliveryPilot:
                                  device=getattr(self.reader, 'device', None),
                                  stability=self.stability, monotonic_s=self._now())
             self._event('session', schema_version=1, source=self.source,
+                        required=self.required, unavailable_reason=self.unavailable_reason,
+                        auto_zero_under_zero=self.auto_zero_under_zero,
                         min_increase_g=self.min_increase_g, timeout_s=self.timeout_s,
                         stability=asdict(self.stability),
                         positive_detection=self.positive_detection,
@@ -157,14 +179,24 @@ class DeliveryPilot:
         return result
 
     def _measurement(self, phase, check):
+        if check is not None:
+            check()
+        if self.unavailable_reason is not None:
+            raise ScaleError(self.unavailable_reason)
         samples = []
         trial_id = self._current['trial_id']
+        from .scale_zero import UnderZeroWindow
+        negative = UnderZeroWindow(self.stability)
+        zero_attempted = False
 
         def on_sample(sample):
             self._raw.write(dict(sample.to_record(), trial_id=trial_id, phase=phase))
             samples.append(sample)
             if check is not None:
                 check()
+            if (phase == 'baseline' and self.auto_zero_under_zero and not zero_attempted
+                    and negative.add(sample)):
+                raise _ZeroBaselineRequested()
             if (phase == 'post' and self.positive_detection == 'first_increase'
                     and sample.weight_g is not None and sample.invalid_reason is None
                     and sample.status in (ScaleStatus.ZERO, ScaleStatus.MOVING, ScaleStatus.STABLE)):
@@ -188,8 +220,31 @@ class DeliveryPilot:
         try:
             if check is not None:
                 check()
-            stable = self.reader.read_stable(self.timeout_s, config=self.stability,
-                                             on_sample=on_sample)
+            deadline = self._now() + self.timeout_s
+            while True:
+                remaining = deadline - self._now()
+                if remaining <= 0:
+                    raise ScaleError('자동 영점 후 새 기준 무게 확보 시간 초과')
+                try:
+                    options = {'check': check} if getattr(
+                        self.reader, 'interruptible_stable_read', False) is True else {}
+                    stable = self.reader.read_stable(remaining, config=self.stability,
+                                                    on_sample=on_sample, **options)
+                    break
+                except _ZeroBaselineRequested:
+                    if self._now() >= deadline:
+                        raise ScaleError('자동 영점 요청 전 기준 무게 확보 시간 초과')
+                    if phase != 'baseline' or self._current['close_requests']:
+                        raise ScaleError('파지 시작 후에는 자동 영점을 수행할 수 없습니다')
+                    zero_attempted = True
+                    self._event('auto_zero_requested', trial_id=trial_id, phase=phase,
+                                before_weight_g=samples[-1].weight_g)
+                    request = getattr(self.reader, 'request_zero', None)
+                    if not callable(request):
+                        raise ScaleError('저울 reader가 자동 영점을 지원하지 않습니다')
+                    evidence = request()
+                    self._event('auto_zero_command_returned', trial_id=trial_id, evidence=evidence)
+                    # read_stable drains queued reports and starts a new window.
         except _FirstIncrease as detected:
             result = detected.measurement
             self._event('measurement', trial_id=trial_id, phase=phase, measurement=result)
@@ -208,6 +263,13 @@ class DeliveryPilot:
         if (len(accepted) != stable.samples or not accepted
                 or any(not sample.stable for sample in accepted)):
             raise ScaleError('Stable reading does not match its recorded samples')
+        if zero_attempted:
+            verified = all(sample.weight_g == 0 for sample in accepted)
+            self._event('auto_zero_verified', trial_id=trial_id, verified=verified,
+                        weight_g=stable.weight_g, samples=stable.samples)
+            if not verified:
+                raise ScaleError('자동 영점 후 새 정상 0 g 구간을 확인하지 못했습니다')
+            result['auto_zero_verified'] = True
         units = {(s.unit_code, s.exponent) for s in accepted}
         result.update(min_weight_g=min(s.weight_g for s in accepted),
                       max_weight_g=max(s.weight_g for s in accepted))
@@ -225,6 +287,16 @@ class DeliveryPilot:
         self._event('measurement', trial_id=trial_id, phase=phase, measurement=result)
         return result
 
+    def _optional_error(self, exc):
+        from .delivery_async import ScaleMeasurementCancelled, ScaleObservationSkipped
+        if self.required or not isinstance(exc, ScaleError) or isinstance(exc, ScaleMeasurementCancelled):
+            return False
+        # Missing/broken scales are disabled for this session. A healthy but
+        # unfinished observation may try again during the next approach.
+        if not isinstance(exc, ScaleObservationSkipped):
+            self.unavailable_reason = str(exc)
+        return True
+
     def begin(self, metadata=None, check=None):
         self._require_open()
         if self.pending:
@@ -237,6 +309,11 @@ class DeliveryPilot:
                 raise ScaleError(self._current['baseline']['invalid_reason'])
         except BaseException as exc:
             self._current['error'] = dict(type=type(exc).__name__, message=str(exc))
+            if self._optional_error(exc):
+                self._current['baseline'] = None
+                self._event('observation_unavailable', trial_id=self._current['trial_id'],
+                            phase='baseline', error=self._current['error'])
+                return None  # Preserve trial and subsequent close acknowledgement.
             self.finish('baseline_error', reason='baseline_error', measure=False)
             raise
         return dict(self._current['baseline'])
@@ -302,6 +379,8 @@ class DeliveryPilot:
             trial['reason'] = reason or 'close_not_requested'
         elif not measure:
             trial['reason'] = reason or 'post_measurement_skipped'
+        elif trial['baseline'] is None:
+            trial['reason'] = 'baseline_unavailable'
         else:
             try:
                 trial['post'] = self._measurement('post', check)
@@ -309,7 +388,7 @@ class DeliveryPilot:
             except BaseException as exc:
                 trial['reason'] = 'post_measurement_error'
                 trial['error'] = dict(type=type(exc).__name__, message=str(exc))
-                error = exc
+                error = None if self._optional_error(exc) else exc
         trial.update(ended_utc=utc_now(), ended_monotonic_s=self._now())
         self._event('trial_result', **trial)
         self._results.append(trial)

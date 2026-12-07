@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 THIRD_PARTY = PROJECT_ROOT / "third_party"
 FOUNDGRASP_ROOT = THIRD_PARTY / "FoundGrasp"
 KORAS_ROOT = THIRD_PARTY / "koras-gripper-wrapper"
-DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "default.yaml"
+DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "base.yaml"
 
 
 def add_vendor_paths(*roots):

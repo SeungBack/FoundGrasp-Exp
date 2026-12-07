@@ -8,6 +8,7 @@ import pytest
 from efg import motion
 from efg.camera import CameraError
 from efg import transfer_plan
+from efg.motion_command import common_cartesian_limits
 from scipy.spatial.transform import Rotation
 
 
@@ -31,11 +32,11 @@ def setup(monkeypatch):
                                 "approach_acc_mm_s2": 500, "approach_timeout_s": 1})
 
 
-def test_queues_blend_then_exact_stop_and_waits_for_settle(setup):
+def test_queues_independent_travel_and_approach_without_intermediate_host_wait(setup):
     p = setup
     assert motion.approach_blended(p.robot, p.pre, p.grasp, p.cfg)
     first, last = p.robot.arm.set_position.call_args_list
-    assert first.kwargs == dict(speed=700., mvacc=500., mvtime=0, radius=5.,
+    assert first.kwargs == dict(speed=700., mvacc=500., mvtime=0, radius=-1.,
                                 is_radian=True, wait=False, only_check_type=0)
     assert last.kwargs == dict(speed=150., mvacc=500., mvtime=0, radius=-1,
                                is_radian=True, wait=False, only_check_type=0)
@@ -80,12 +81,16 @@ def test_approach_measured_joint_failure_stops_without_error_reset(setup, reply)
 
 
 @pytest.mark.parametrize("ready", [True, False])
-def test_width_adjustment_runs_after_pregrasp_command_before_approach(setup, ready):
+@pytest.mark.parametrize('radius', [0., 20.])
+def test_width_adjustment_runs_after_pregrasp_command_before_approach(setup, ready, radius):
     p = setup
+    p.cfg['travel_speed_mm_s'] = p.cfg['approach_speed_mm_s']
+    p.cfg['pregrasp_blend_radius_mm'] = radius
 
     def prepare():
         assert p.robot.arm.set_position.call_count == 1
         assert p.robot.arm.set_position.call_args.kwargs["wait"] is False
+        assert p.robot.arm.set_position.call_args.kwargs['radius'] == (radius or -1)
         return ready
 
     assert motion.approach_blended(p.robot, p.pre, p.grasp, p.cfg, prepare=prepare) is ready
@@ -141,6 +146,33 @@ def test_rejected_second_command_cancels_first_without_clearing_error(setup):
     p.robot.arm.clean_error.assert_not_called()
 
 
+def test_approach_c31_details_are_recorded_before_stop(setup):
+    p = setup
+    p.robot.arm.get_state.return_value = 0, 5
+    p.robot.arm.get_err_warn_code.return_value = 0, [31, 0]
+    p.robot.arm.get_c31_error_info.side_effect = lambda: (
+        p.robot.stop_motion.assert_not_called() or (0, [6, .143, 7.854]))
+    metrics = {}
+    assert not motion.approach_blended(p.robot, p.pre, p.grasp, p.cfg, metrics=metrics)
+    assert metrics['fault_snapshot']['native_fault_info'] == [6., .143, 7.854]
+    assert '31' in metrics['failure_message']
+    p.robot.stop_motion.assert_called_once()
+
+
+def test_fault_query_failure_does_not_replace_original_approach_error(setup):
+    p = setup
+    p.robot.arm.set_position.side_effect = [0, 9]
+    def disconnected():
+        p.robot.stop_motion.assert_called_once()
+        raise OSError('read failed')
+    p.robot.arm.get_err_warn_code.side_effect = disconnected
+    metrics = {}
+    assert not motion.approach_blended(p.robot, p.pre, p.grasp, p.cfg, metrics=metrics)
+    assert 'code=9' in metrics['failure_message']
+    assert 'read failed' in metrics['fault_snapshot']['errors_reply']
+    p.robot.stop_motion.assert_called_once()
+
+
 @pytest.mark.parametrize("after", [1, 2])
 def test_camera_failure_cancels_pending_motion(setup, after):
     p = setup
@@ -157,6 +189,7 @@ def test_camera_failure_cancels_pending_motion(setup, after):
 
 def test_controller_fault_stops_and_short_leg_limits_radius(setup):
     p = setup
+    p.cfg['travel_speed_mm_s'] = p.cfg['approach_speed_mm_s']
     p.pre[2, 3] = .11
     p.robot.arm.get_err_warn_code.return_value = 0, [31, 0]
     assert not motion.approach_blended(p.robot, p.pre, p.grasp, p.cfg)
@@ -169,9 +202,9 @@ def transfer(setup, monkeypatch):
     # These unit tests isolate execution/barriers. Native check call ordering
     # and exact command identity are covered by test_stopped_transfer.py.
     monkeypatch.setattr(transfer_plan, 'preflight_with_retiming',
-                        lambda arm, commands, **kwargs: (commands, 1.))
+                        lambda arm, commands, **kwargs: (common_cartesian_limits(commands), 1.))
     monkeypatch.setattr(motion, 'preflight_with_retiming',
-                        lambda arm, commands, **kwargs: (commands, 1.))
+                        lambda arm, commands, **kwargs: (common_cartesian_limits(commands), 1.))
     p = setup
     p.pre[2, 3] = .5
     p.robot.R_home_tcp = np.diag([1., -1., -1.])
@@ -190,7 +223,8 @@ def transfer(setup, monkeypatch):
     start[2, 3] = .4
     target, _ = transfer_plan.transfer_waypoint(p.pre, p.lift, p.drop, p.robot.R_home_tcp)
     p.robot.get_tcp_pose.side_effect = lambda: (
-        target if p.robot.arm.set_position.call_count == 2 else start, None)
+        target if p.robot.arm.set_position.call_count == 2 else
+        p.pre if p.robot.arm.set_position.call_count == 1 else start, None)
     p.plan = transfer_plan.prepare_transfer(p.robot, p.pre, p.lift, p.cfg, p.drop)
     return p
 
@@ -270,16 +304,17 @@ def test_large_rotation_limits_reorientation_speed():
     assert speed == 100
 
 
-def test_retreat_and_reorientation_use_distinct_speeds(transfer):
+def test_connected_retreat_and_reorientation_use_common_limits(transfer):
     p = transfer
     p.cfg.update(retreat_speed_mm_s=140, reorient_speed_mm_s=80,
                  reorient_acc_mm_s2=125, reorient_angular_speed_deg_s=20)
     p.plan = transfer_plan.prepare_transfer(p.robot, p.pre, p.lift, p.cfg, p.drop)
     assert motion.lift_and_transfer_blended(p.robot, p.plan, p.cfg, p.drop)
     retreat, rise = p.robot.arm.set_position.call_args_list
-    assert retreat.kwargs["speed"] == 140
+    assert retreat.kwargs["speed"] == rise.kwargs["speed"]
     assert rise.kwargs["speed"] == pytest.approx(110 * 20 / 180)
     assert rise.kwargs["mvacc"] == 125
+    assert retreat.kwargs["mvacc"] == rise.kwargs["mvacc"]
     assert retreat.kwargs["radius"] > 0 and rise.kwargs["radius"] == -1
 
 

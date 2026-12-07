@@ -28,12 +28,15 @@ class TaktStats:
 
 
 class CycleTiming:
-    def __init__(self):
+    def __init__(self, stage="홈 복귀", *, on_mark=None, on_detail=None):
         self.started = self.last = time.perf_counter()
-        self.stage = "홈 복귀"
+        self.stage = stage
         self.durations = {}
+        self.details = {}
         self.notes = []
         self.finished = False
+        self.on_mark = on_mark
+        self.on_detail = on_detail
 
     def mark(self, stage):
         if self.finished:
@@ -41,6 +44,14 @@ class CycleTiming:
         now = time.perf_counter()
         self.durations[self.stage] = self.durations.get(self.stage, 0.) + now - self.last
         self.stage, self.last = stage, now
+        if self.on_mark is not None:
+            self.on_mark(stage)
+
+    def detail(self, label, seconds):
+        """Record a measured subinterval, never add it to the elapsed total."""
+        self.details[label] = self.details.get(label, 0.) + seconds
+        if self.on_detail is not None:
+            self.on_detail(label, seconds)
 
     @property
     def elapsed(self):

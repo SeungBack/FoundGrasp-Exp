@@ -1,5 +1,6 @@
 """Endpoint route selection using synthetic IK, without a robot connection."""
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from efg import selection
 from efg.config import load_config
 from efg.motion_command import PlanRejected
+from efg.floor import FloorPlane
 
 
 @pytest.fixture
@@ -56,6 +58,73 @@ def test_uses_actual_all_joint_angles_not_home_j7(scene):
     target, _ = selection.transfer_waypoint(
         s.T_tcp_pre, s.T_tcp_lift, p.cfg['drop'], p.robot.R_home_tcp, s.transfer_sign)
     assert target[0, 0] < 0
+
+
+def test_execution_geometry_rejection_happens_before_robot_ik(scene):
+    def reject(candidate):
+        raise PlanRejected('observed finger overlap')
+    ik = Mock(side_effect=AssertionError('Rejected geometry must not reach IK'))
+    scene.robot.flange_ik_joints_deg = ik
+    report = selection.select_grasp([SimpleNamespace(score=1., width=.06, depth=0.)],
+                                   np.eye(4), scene.cfg, scene.robot, geometry_prepare=reject)
+    assert report.selected is None
+    assert all('observed finger overlap' in reason for _, reason in report.rejected)
+    ik.assert_not_called()
+
+
+def test_adjusted_scene_target_is_the_target_given_to_native_planner(scene):
+    from dataclasses import replace
+    seen = []
+    def geometry(c):
+        if c.execution_geometry is not None:
+            return c
+        poses = {}
+        for name in ('T_tcp_grasp', 'T_tcp_pre', 'T_tcp_lift'):
+            t = getattr(c, name).copy(); t[2, 3] += .01; poses[name] = t
+        return replace(c, **poses, execution_geometry={'clear': True, 'backoff_m': .01})
+    def planner(c):
+        seen.append(c.T_tcp_grasp.copy())
+        assert c.execution_geometry['clear']
+        return c
+    report = selection.select_grasp([SimpleNamespace(score=1., width=.06, depth=0.)],
+                                   np.eye(4), scene.cfg, scene.robot,
+                                   geometry_prepare=geometry, candidate_prepare=planner)
+    assert report.selected.T_tcp_grasp[2, 3] == pytest.approx(.11)
+    np.testing.assert_allclose(seen[0], report.selected.T_tcp_grasp)
+
+
+def test_geometry_read_failure_is_not_swallowed_as_candidate_rejection(scene):
+    def invalid(_):
+        raise RuntimeError('invalid scene')
+    with pytest.raises(RuntimeError, match='invalid scene'):
+        selection.select_grasp([SimpleNamespace(score=1., width=.06, depth=0.)],
+                               np.eye(4), scene.cfg, scene.robot, geometry_prepare=invalid)
+
+
+@pytest.mark.parametrize('extra', [0., .05])
+def test_reference_depth_survives_symmetry_selection_and_plan_preparation(extra):
+    cfg = load_config()
+    cfg['selection']['camera_up']['prefer'] = False
+    cfg['selection']['approach_extra_m'] = extra
+    g = SimpleNamespace(score=.9, width=.06, depth=.0253,
+                        rotation_matrix=np.array([[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]]),
+                        translation=np.array([.3, 0., .1]))
+    seen = []
+    def geometry(c):
+        assert c.reference_insertion_m == g.depth
+        if c.closing_sign == 1:
+            raise PlanRejected('Reject first symmetry to exercise reconstruction')
+        return c
+    def planner(c):
+        seen.append(c.reference_insertion_m)
+        return c
+    report = selection.select_grasp([g], np.eye(4), cfg, geometry_prepare=geometry,
+                                    candidate_prepare=planner)
+    assert report.selected.closing_sign == -1
+    assert report.selected.reference_insertion_m == g.depth
+    assert seen == [g.depth]
+    assert np.dot(report.selected.T_tcp_grasp[:3, 3]-g.translation,
+                  report.selected.T_tcp_grasp[:3, 2]) == pytest.approx(g.depth + extra)
 
 
 def test_nearer_upper_symmetry_is_selected(scene):
@@ -189,6 +258,43 @@ def test_whole_path_rejection_tries_other_grasp_symmetry_before_approach(scene):
     assert visited == [1, -1]
     assert report.selected.closing_sign == -1
     assert any('C21' in reason for _, reason in report.rejected)
+
+
+@pytest.mark.parametrize('height,possible', [(.053647913, True), (0., False)])
+def test_floor_adjustment_precedes_all_candidate_ik(scene, monkeypatch, height, possible):
+    p = scene
+    p.cfg['selection'].update(approach_extra_m=.05, use_grasp_depth=False)
+    monkeypatch.setattr(selection, 'grasp_to_base',
+                        lambda *_: (np.eye(3), np.array([.3, 0., height])))
+    original = selection.tool_pose_from_grasp
+
+    def inserted(*args, **kwargs):
+        target = original(*args, **kwargs)
+        target[:3, 3] += kwargs['insertion_m'] * target[:3, 2]
+        return target
+
+    monkeypatch.setattr(selection, 'tool_pose_from_grasp', inserted)
+    p.robot.flange_ik_joints_deg = Mock(
+        side_effect=lambda T: np.zeros(7) if T[2, 3] >= .008 - 1e-10 else None)
+    grasps = [SimpleNamespace(score=1., width=.06, depth=0.)]
+    prepared = Mock(side_effect=lambda candidate: candidate)
+    report = selection.select_grasp(grasps, np.eye(4), p.cfg, p.robot,
+                                    candidate_prepare=prepared, floor_map=FloorPlane(0.))
+    if possible:
+        assert report.selected is not None
+        assert report.selected.T_tcp_grasp[2, 3] == pytest.approx(.008)
+        assert report.selected.T_tcp_pre[2, 3] == pytest.approx(.108)
+        assert prepared.call_args.args[0] is report.selected
+        assert all(call.args[0][2, 3] >= .008 - 1e-10
+                   for call in p.robot.flange_ik_joints_deg.call_args_list)
+        # The same raw pose used to be rejected before reaching the floor clamp.
+        assert selection.select_grasp(grasps, np.eye(4), p.cfg, p.robot,
+                                      candidate_prepare=prepared).selected is None
+    else:
+        assert report.selected is None
+        assert all('바닥 여유' in reason for _, reason in report.rejected)
+        p.robot.flange_ik_joints_deg.assert_not_called()
+        prepared.assert_not_called()
 
 
 def test_alternative_route_planner_is_not_vetoed_by_single_configured_upper(scene):

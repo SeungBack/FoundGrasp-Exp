@@ -1,0 +1,2430 @@
+FoundGrasp 실로봇 문제 — 새 세션 인수인계
+작성 기준: 2026-12-01, Asia/Seoul. 작업 디렉터리 /home/user/exp_foundgrasp
+HEAD: cb2e8f963be5dafb1360ef0e044dc51a65ae53e4
+
+0. 이 문서를 먼저 읽을 것
+
+사용자는 이전 에이전트가 원인과 실물 좌표 관계를 확인하지 않고 설정을 반복 변경하여,
+기존에 잡던 물체를 허공에서 잡게 만든 일에 매우 화가 나 있다. 마지막 요청은 문제
+해결 작업을 중단하고 새 세션에 정확하게 인수인계하는 것이다. 추가 장비 작업을 하지 않았다.
+이번 실패는 사용자의 설정 실수로 돌리면 안 된다. 이전 에이전트가 실물 검증 없이
+기본 추가 삽입량을 50→0mm로 바꾼 것이 확인된 잘못이다. 아래에서 사실·가정·미검증을 구분한다.
+
+루트 HANDOFF.md는 2026-09-16의 플렉스 팁 기록이다. TCP 215mm, stroke 100mm,
+안전 검사 비활성 등의 내용은 현재 상태가 아니다. 이 파일과 실제 설정/실행 manifest를 우선한다.
+워크트리는 대규모 미커밋 변경 상태다. git reset/clean/일괄 checkout으로 되돌리지 말 것.
+이전부터 있던 변경과 이 세션 변경이 섞여 있다. 커밋/푸시하지 않았다.
+
+1. 사용자의 실제 목표와 작업 방식
+
+강성 핑거+고무 패드로 박스 안 물체를 6-DoF grasping 논문 실험에 사용할 수 있게 잡고
+이송하는 것. 파지 접근 중 바닥/박스/물체 접촉, 관절 무리와 C31 보호 정지, 상승 IK/경로
+실패를 줄이고 검출 성능을 유지하면서 처리량을 높이려 한다. 박스 위치는 바뀔 수 있고
+정확한 박스 CAD/자세를 매번 줄 수 없다. 외부 카메라는 제외한다.
+Fin-ray의 형상 순응성이 검출/기하 보정 성능을 가리는 문제를 우려하여 강성 핑거를 선택했다.
+
+사용자는 코드·실험 기록·실측값을 면밀히 검토하고, 필요한 변경을 논의한 후 하나씩
+진행하길 원한다. 이미 받은 치수를 다시 묻거나, 목적 없이 캘리브레이션을 반복하거나,
+충돌 검사 통과 개수/단위 테스트 수를 실로봇 개선으로 제시하면 안 된다.
+실물 실험 자체는 이전에 허용했으나 이 인수인계 요청을 새 이동 명령 허가로 해석하지 않는다.
+현재 현장 상태를 모르는 채 로봇을 구동하지 말 것. 검토·오프라인 작업은 계속할 수 있다.
+
+2. 이전 에이전트가 한 잘못과 현재 복구 상태
+
+기존 selection.approach_extra_m=0.05를 오프라인 기하 검사 결과만 보고 0.0으로 바꿨다.
+예측 grasp depth는 유지했지만 전체 삽입량을 50mm 줄여, 동일 후보의 TCP 목표를 접근
+방향 반대로 50mm 이동시켰다. 사용자는 다시 허공에서 잡는다고 보고했다.
+점군 안에서 손가락 간섭이 줄었다는 사실은 실제 로봇이 물체를 잡을 위치에 온다는 증거가
+아니다. 동일한 좌표 오차를 공유하는 검출/점군 검사만으로 실물 정합을 검증할 수 없다.
+
+현재 configs/default.yaml의 approach_extra_m는 0.05로 복구했다.
+configs/scale_pilot.yaml도 상속 결과 0.05다. 예측 depth는 여전히 true다.
+50mm가 물리적으로 옳거나 최적이라는 뜻은 아니다. 이전 값 복구이며 그 필요성은 미검증이다.
+이 복구 후 로봇을 실행하지 않았다. 다른 변경까지 전부 예전 상태로 되돌린 것도 아니다.
+특히 실물 핑거 검사와 depth 보존 제약은 남아 있어서, 추가 50mm에 간섭이 있으면 후보가
+기각될 수 있다. 복구를 두고 '기존 동작 완전 복원' 또는 '충돌 문제 해결'이라고 말하지 말 것.
+
+configs/rigid_validation.yaml에는 검증용 extra=0, 최종 NMS=false/top_k=0이 남아 있다.
+이 파일을 검증 완료된 해결책으로 취급하거나 바로 실행하지 말 것.
+
+3. 사용자에게 이미 확인한 실물 정보 — 다시 묻지 말 것
+
+로봇: xArm7, IP 192.168.1.214, SDK 1.18.4, FW v2.7.1.
+카메라: 손목 장착 D435, serial 238722071470.
+그리퍼: KORAS, 강성 핑거+고무 패드.
+플랜지 장착면→손가락 끝 길이: 약 197mm (사용자가 기준점을 재확인함).
+한쪽 핑거: 길이 80mm, 너비 25mm, 금속 두께 6mm, 고무 패드 1mm.
+완전 닫힘 실제 간격 0mm, 완전 열림 120mm.
+손끝 사이 중앙은 플랜지 중심축 위에 좌우 대칭: 사용자 확인 완료.
+개폐 방향이 실제 플랜지/TCP Y축인지의 독립 검증은 완료되지 않았다.
+고무 패드 부착 범위는 미실측이며 검사기는 안쪽 면 전체를 덮는 외곽으로 근사한다.
+박스 바닥 높이는 사용자가 base 높이와 같다고 답했다. 정밀 실측값으로 취급하지 않는다.
+정반 이웃 구멍 간격 25mm: 사용자 확인 완료.
+수동 팁 정렬 당시 사용자가 말한 표면과 간격은 약 3mm이며 XY도 대략 맞춘 상태였다.
+보드 실측: 가로 5칸=202mm, 세로 7칸=284.5mm. 기존 설정 한 칸 41mm와 다름.
+카메라 앞 유리→보드 거리: 약 580mm. 정밀 기준값이 아니다.
+
+그리퍼는 본체 버튼으로 초기화한다. 소프트웨어 Modbus initialize(101)는 과거 방향
+학습 손상 이력이 있으므로 보내지 않는다. initialize_on_connect=false 유지.
+C31 보호를 무시하거나 sensitivity를 낮추거나 자동 해제/재시도하여 계속 움직이지 않는다.
+과거 사용자가 C31만 1회 해제를 승인한 적은 있지만 새 세션의 포괄적 재승인이 아니다.
+저울이 없는 실험에서는 사용하지 않도록 하라는 사용자 지시가 있다.
+
+4. 현재 기본 설정과 별도 프로파일
+
+configs/default.yaml:
+  TCP [0,0,197,0,0,0] mm/deg
+  use_grasp_depth=true, approach_extra_m=0.05 (복구됨)
+  접근 기울기 제한 25도, pre-grasp 거리 100mm
+  floor_limit enabled=true, plane base Z=0, clearance=8mm
+  execution_collision enabled=true, voxel=3mm, clearance=3mm, min_points=3, policy=reject
+  travel=1000, approach=900, retreat=900, lift=1000 mm/s, 관련 가속도 1800 mm/s²
+  현재의 높은 속도가 실물 안정성 검증을 통과했다는 뜻은 아니다.
+FoundGrasp 기본 최종 NMS=50mm/30도, top_k=50 (어댑터 기본값 포함).
+configs/benchmark.yaml도 NMS=true/top_k=50이며 postprocess.protocol=common이다.
+
+configs/trim_trial.yaml: 추가 50mm, trim, 저속 1회 실험용, 저울 끔.
+configs/rigid_validation.yaml: trim_trial 상속, 추가 0mm, reject,
+  최종 NMS=false/top_k=0, travel/lift=100, approach=50 mm/s,
+  home/drop joint=20deg/s, 저울 끔, _console.mode=once/max_attempts=1.
+_console 한도는 runner 실행 맥락의 설정이다. run.py 직접 실행을 1회 동작이라고
+단정하지 말고 호출 경로를 확인할 것. 새 세션은 이 미검증 프로파일을 자동 실행하지 말 것.
+
+5. 가장 최근 실패 기록 — 먼저 이것을 볼 것
+
+outputs/20261201_193252_552870_foundgrasp_scale/
+  manifest.json, delivery_events.jsonl
+  cycle001~004_attempt00_frame.npz / _grasps.npy / _raw_grasps.npy
+  cycle001~004_attempt00_execution_geometry.json, cycleNNN_grasps.jpg
+이 실행은 저속 검증 프로파일이 아니라 기본 고속/저울 사용 설정이었다.
+manifest: 추가 0mm, TCP197mm, NMS=true/top50, approach900mm/s.
+사용자는 '또 허공에서 잡으려고 한다'고 보고했다. 특정 사이클별 육안 라벨은 받지 않았다.
+
+cycle | 예측=실행 삽입 mm | 보낸 목표 Z mm | 같은 후보에 추가50 적용 시 Z mm | 로그
+1     | 18.3068           | 84.2851        | 34.6609                       | 도착 감지 없음, delta0
+2     | 24.3086           | 78.2012        | 30.8013                       | 저울 +337.3593g 감지
+3     | 19.0739           | 72.2239        | 23.21                         | 도착 감지 없음, delta0
+4     | 19.2656           | 72.1120        | 23.2991                       | CameraError로 중단
+모든 사이클 collision backoff=0, policy=reject. 이번에는 trim이 목표를 올린 것이 아니다.
+추가50 열은 동일 후보의 비교 계산이며, 과거 실제 실행 목표를 관측한 값이 아니다.
+control_outcome=success는 동작 완료이고 물체 파지 성공이 아니다. 전부 실패했다고 쓰지 말 것.
+
+outputs/20261201_193211_713006_foundgrasp_scale/ 는 직전 실행.
+추가0으로 목표를 선정했지만 저울 baseline timeout, close 미실행. 파지 실패 라벨이 아니다.
+
+6. 앞선 허공 파지와 좌표 변환 감사
+
+outputs/trim_trial_20261201_184315/
+  failed_trial_analysis.json
+  coordinate_contract_audit.json
+  relative_geometry_check.json
+  artifacts/20261201_184709_foundgrasp/
+
+사용자가 허공에서 닫혔다고 보고한 이 실험의 예측 depth는 25.2856mm.
+추가50 적용 삽입75.2856 / 목표Z23.6944 → floor 후Z25.2636 → scene trim 후Z75.1139.
+최종 삽입18.6356mm로 예측 depth보다6.65mm 얕아졌다. 이 손실을 허용한 로직을 수정했다.
+원래 추가50 명령과 최종목표 간 Z차이는51.42mm지만, 예측 손끝 대비 오차가51mm라는 뜻은 아니다.
+
+코드/SDK 좌표 계약 감사 결과:
+  grasp camera fingertip = translation + depth * rotation[:,0]
+  grasp X=접근, Y=개폐 → tool Z=접근, Y=개폐
+  SDK Cartesian target은 TCP. 검토한 경로에서 TCP offset을 두 번 더하는 오류는 없었다.
+  197mm에는 80mm 핑거 길이가 포함됨. 다시 더하지 않는다.
+  소프트웨어 변환 왕복 일치가 실제 손끝 정합의 증명은 아니다.
+
+ExecutionScene는 실측 핑거 외곽의 pre→grasp 직선 sweep을 전체 관측 점군과 검사한다.
+검출 ROI 밖도 검사하므로 보이는 박스 표면은 CAD 없이 고려할 수 있다.
+가림 뒤 공간, 그리퍼 본체/카메라/로봇 링크, 닫힘 중 물체, 잡힌 물체의 상승·이송 충돌은
+포함하지 않는다. 빈 공간 보증이나 완전한 로봇 충돌 검사기가 아니다.
+검출과 점군에 같은 hand-eye 변환을 적용하면 상대 간섭은 그대로이다. 이것으로 hand-eye
+정확성을 판정하면 순환 검증이다. 반면 base 바닥 검사/IK/실제 명령에는 절대 변환이 중요하다.
+
+7. 기존 삽입값의 근거를 찾다가 확인한 기록 (마지막 읽기 전용 조사)
+
+/home/user/r_foundgrasp/01.docs/grasp_pick_튜닝노트.md 44~49행:
+  초기 extra20mm에서 파지가 얕아35mm로 상향 후 양호했다고 기록.
+  항상 비슷한 양만큼 모자라면 TCP offset 또는 KORAS 형상/모델 차이를 실측하라고 명시.
+즉 추가 삽입은 과거의 경험적 보정이었다. 그 기록은 현재 강성 핑거의50mm를 정당화하지 않는다.
+루트 구 HANDOFF.md(9/16)는 flex TCP215mm, extra40mm였다고 기록한다.
+docs/guide.md 731행 부근의 과거 변경 설명:
+  TCP223/extra70 → TCP203/extra50은 extra−TCP_Z가 같아 같은 후보의 플랜지 목표를 유지.
+  TCP203→실측197은 같은 TCP 목표에서 플랜지를 접근 방향으로6mm 더 이동시킴.
+이런 이력을 빼고 extra만0으로 바꾼 판단이 잘못이었다. 현재50mm의 구성 요소는 아직 분리하지 못했다.
+
+8. 캘리브레이션 조사 — 반복하거나 과장하지 말 것
+
+활성 파일:
+/home/user/r_foundgrasp/02.dev/hand_eye_calib/outputs/hand_eye_latest.yaml
+SHA256 592b7a1ed7160d82c7bda5dd93bb5b3a40f7308572ca65522af1d397a52f1423
+최근 분석 중 활성 파일은 바꾸지 않았다. 후보 파일을 실행에 적용하지 않았다.
+
+outputs/geometry_check_20261201_164406_108836/coarse_observation.json:
+  약3mm 간격·대략 XY 정렬·2.787도 tilt의 수동 비교에서,
+  camera surface Z28.1119mm, tip/gap 기반 surface Z-5.6886mm → 조건부 차이33.8006mm.
+  정밀 동시 관측이 아니므로 일괄 -33.8mm 보정으로 사용하면 안 된다.
+
+outputs/recalibration_20261201_170018/:
+  session_20261201_170020/ : 이미 수집한 보드/로봇 자료
+  validation.json, board_metric_check.json
+  physical_reference_173624/comparison.json
+  motion_check/measured_rgbd_handeye_check.json
+  motion_check/physical_reference_decision.json
+  motion_check/existing_manual_recheck.json, native_manual_recheck.json
+  measured_board_check.py/json (사용자 실측202/284.5mm 반영한 오프라인 계산)
+
+고정 factory RGB-D 기반 보정 후보의 held residual은 기존41mm 보드 가정4.744mm에서
+실측 반영4.265mm로 줄었다. 이것은 자료 내 적합도이며 실물 오차4mm 보장이 아니다.
+후보 변환은 앞선 대략 수동 점의 Z차이를 줄이지만 XY오차가 남고, 깊이 오차를 흡수한
+유효 RGB-D 정합일 수 있다. held 자료도 이미 진단에 사용되어 독립 실물 검증이 아니다.
+재인쇄나 카메라 앞 거리 재측정을 먼저 요구하지 말 것. 필요한 새 실험은 기존 기록으로
+구분할 수 없는 가설과 판정 기준을 먼저 제시하여 한 번에 설계해야 한다.
+
+9. NMS/삽입 오프라인 감사 결과와 한계
+
+scripts/audit_execution_policy.py
+outputs/execution_policy_review_20261201/report.json / summary.json
+143개 저장 장면 (최근19:32/19:33 실행 전의 고정 자료). 모두 후보 배열이 있었고,
+123개에 과거 선택 메타데이터가 있었다. 나머지20개를 '후보 배열 없음'이라고 쓰면 오류다.
+현재 실측 핑거/기하 제약으로 재생한 후보 존재 장면 수:
+  extra50 + reject +3mm =7
+  예측depth만 + reject +3mm =121
+  extra50 + 예측depth 보존trim +3mm =111
+  예측depth만 +1mm =123 (민감도 분석만, 1mm 적용 안 함)
+기존 장면은 당시 TCP/핑거 설정이 달랐으므로 물리적 충돌 라벨이나 성공률이 아니다.
+이 수치로 기본extra0을 적용한 것이 이전 에이전트의 잘못이다.
+
+scripts/audit_nms.py
+outputs/nms_review_20261201/report.json / summary.json / suppression_witnesses.json
+각 RGB-D를 최종 NMS/top-k 없이 한 번씩 재추론하고 동일 후보 배열에6조건 적용.
+decoder voxel reduction, refiner budget1024와 내부 선택은 그대로다.
+기본 legacy 후처리, extra0, 3mm 여유, 현재 기하 제약, IK/컨트롤러 검사 없음.
+  50mm/30도 NMS +top50:121장면
+  50mm/30도 NMS +전체:121장면
+  20mm/15도 NMS +top50:122장면
+  10mm/10도 NMS +top200:123장면
+  NMS없음 +top50:98장면
+  NMS없음 +전체:123장면
+NMS만 끄고top50을 유지하면 근접 후보가 목록을 채워 기하 대안이 줄었다.
+원래 NMS 때문에 후보가 없어지는2장면에서는 retained 후보가26도/30도로25도 제한에
+탈락하면서 주변의 통과 가능 후보를 먼저 억제했다. 단순 제거율보다 실행 제약 앞의 억제가 문제.
+  outputs/20261120_170002_108790_foundgrasp_scale/cycle015_attempt00
+  outputs/20261124_121200_959017_foundgrasp_scale/cycle008_attempt00
+10mm/10도 NMS 비용 중앙값85ms, 원래NMS12ms. NMS없는 전체 기하 탐색 중앙값8.2ms,
+최대약230ms. 실물 IK 호출 지연/MPPH는 측정하지 않았다.
+NMS 전 원시 후보에는0점이 많다. raw3339→131 같은 숫자를 유효 후보 제거율로 쓰지 않는다.
+기존 _raw_grasps.npy도 detector 내부 NMS 이후 데이터여서 이 비교에는 재추론이 필요했다.
+audit_nms.py의 --reuse-inference 캐시는 배열번호 기반이며 자료/설정 identity를 강제 검증하지
+않는다. 기존 실행은 동일 목록 재개였지만, 다른 목록/설정에 재사용하면 안 된다.
+
+10. 이번 세션에서 수정한 범위 (이전부터 있던 대규모 변경과 구분)
+
+efg/selection.py:
+  SelectedGrasp.reference_insertion_m 추가, 예측depth/extra 유한·비음수 검사,
+  대칭 선택 후 후보 재구성에도 reference 전달.
+efg/floor.py:
+  floor 회피가 예측depth를 잃지 않도록 하한 적용, 이미 얕아진 후보 거부.
+efg/execution_geometry.py (원래부터 untracked였음):
+  trim이 예측depth보다 얕게 만들지 못하게 함. 실제 핑거 체적과 clearance-only 점 수 분리.
+  여유3mm 유지. clearance-only도 기존 기준대로 기각하며 자동 완화하지 않음.
+efg/demo.py:
+  예측depth/요청extra/실행 삽입량 로그 추가.
+configs/default.yaml:
+  extra50→0 오적용 후50으로 복구. 다른 기본 설정 변경은 이 세션 이전 변경도 많음.
+configs/trim_trial.yaml: extra50 명시.
+configs/rigid_validation.yaml: 위의 미검증 저속 설정 신규.
+scripts/audit_execution_policy.py, scripts/audit_nms.py: 오프라인 감사 도구 신규.
+docs/guide.md: 위 동작·제약·분석결과와 복구 경위 기록.
+tests/test_floor.py, test_execution_geometry.py, test_selection_symmetry.py:
+  depth 보존/대칭/반복 회피 회귀 검사. 마지막 symmetry 테스트는extra0/.05 모두 검사.
+tests/test_cycle_replanning.py, test_demo_camera.py: 새 필드에 맞춘 대역 객체 보완.
+
+검증:
+  extra0 적용 당시 전체 tests 1632 passed (2 dependency deprecation warnings).
+  로그 outputs/execution_policy_review_20261201/tests_final.log 는 이 시점의 결과다.
+  extra50 복구 및 테스트 수정 후 관련4파일 101 passed, git diff --check 통과.
+  복구 후 전체 suite는 재실행하지 않았다. 어떤 테스트도 실물 파지 성공을 증명하지 않는다.
+  최근 감사/복구 작업에서 로봇·그리퍼·카메라에 연결하거나 움직이지 않았다.
+
+11. 새 세션이 해야 할 일과 피해야 할 일
+
+사용자의 우선순위는 원래 잡히던 상태를 해친 회귀를 정리하고 원래 충돌/상승 문제로
+돌아가는 것이다. 새 측정이나 새 보호 계층을 잔뜩 추가하는 것이 아니다.
+
+먼저 최신 실패의 manifest와 이전에 동작했던 실제 기록의 manifest/목표를 비교해,
+검출·TCP·삽입·floor·scene·경로의 어느 변경이 실물 목표를 바꿨는지 구분할 것.
+현재50의 적정성이 확인된 것처럼 말하지 말고, nominal grasp 손끝과 실제 손끝의 정합을
+검증할 최소 실험을 논의할 것. 기존 보드/수동 측정 자료와 실측 치수를 재활용한다.
+단위 테스트 통과나 점군 충돌 없음으로 실물 검증을 대체하지 않는다.
+필요한 실험은 '한 물체/명확한 기준점, 접근만 저속으로 확인하고 닫힘 전에 위치 확인'처럼
+무엇을 측정해 어떤 가설을 가를지와 중단 조건을 먼저 구체화할 것. 지금 즉시 실행하라는
+승인이 아니며, 이미 실패한 동일 검사를 설명 없이 다시 요구하는 것도 아니다.
+그 관계가 확인되기 전에는 extra/NMS/속도/캘리브레이션 여러 변수를 동시에 바꾸지 않는다.
+좌표/실물 정합을 기준으로 최종 접근 간섭과 상승 경로를 수정하고, 그 다음 반복 파지와
+속도/처리량 검증으로 돌아간다. 50/0 번갈아 바꾸기, 일괄Z오프셋, C31무시로 해결하지 않는다.
+
+현재 픽 계획은 접근 전에 전체 경로의 native shadow check를 하고, 실제 파지점 정지 후
+닫힘 전에 prepare_transfer를 다시 한다. close 중에도 상태를 감시한다. 이전 로그의
+'상승 C31' 제목만으로 충돌 발생 시점을 단정하지 말 것. 당시 payload/sensitivity 실측
+기록이 없어 모든C31을 접촉 또는 모델 오차 하나로 확정할 수 없다.
+더 복잡한 Admittance Controller를 우선 구현하기보다 확인된 회귀와 실행 좌표부터 처리한다.
+
+12. 외부 자료 확인 범위
+
+AnyGrasp SDK grasp_detection/demo.py와 USAGE.md를 읽었다.
+https://github.com/graspnet/anygrasp_sdk/blob/main/grasp_detection/USAGE.md
+여기에는 tip=translation+depth*rotation[:,0] 규약이 있으나 demo.py는 검출/시각화 예제다.
+이를 완전한 실로봇 실행 코드 검토라고 과장하지 말 것. 여러 오픈소스를 충분히 면밀히
+검토했다는 근거도 이 인수인계에는 없다. 필요하면 실제 실행 구현을 추가 조사해야 한다.
+C31 공식자료를 확인했으나 sensitivity를 낮추거나 보호를 우회하는 변경은 하지 않았다.
+https://docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c31-error.html
+
+이 문서 작성과 상태 보존 이외의 새 수정·실험은 하지 않고 세션을 종료한다.
+
+13. 후속 논의 및 오프라인 작업 — 2026-12-02
+
+이 절은 위의 새 실물 검증 제안보다 최신 사용자 지시다.
+사용자는 추가 실물 확인을 명시적으로 거부했다. 기존 코드의 파지는 잘 되었으며,
+핵심 문제는 속도와 접촉/C31에 따른 정지라고 재강조했다. 치수 재질문·기기 연결·
+재측정 없이 저장 자료와 코드로 진행한다. 이후의 '테스트'를 새 실물 구동 허가로
+확대 해석하지 않는다. 수정은 하나씩 사용자와 논의하고 진행한다.
+
+사용자가 지정한 순서: P0 → P3 → P1 → P2.
+  P0: 잘되던 파지 동작 보존 및 회귀 정리.
+  P3: 연속 이동, 불필요한 정지·대기 감소.
+  P1: F/T 센서 없는 구성에서 접촉 대응/순응 가능성 검토.
+  P2: 접근·탈출 경로의 충돌 감소.
+F/T 센서는 없는 것으로 진행한다. 순응 제어의 부재를 현재 문제의 원인으로
+단정하지 않는다. 기존 AnyGrasp 실행에서도 같은 실행기에서 C31이 관찰됐다.
+
+후속 분석 결과는 outputs/regression_review_20261201/에 있다.
+proposal_not_applied.patch는 새 점군 검사를 진단 전용 report 정책으로 전환하는
+검토안이며 적용하지 않았다. 이 검사는 실제 접촉 후보도 통과시킬 수 있으므로
+충돌 해결책이라고 부르면 안 된다. 기존 삽입/치수/NMS/보호 처리와는 별도 결정이다.
+
+2026-12-02 추가한 파일:
+  scripts/replay_grasp_contract.py
+  tests/test_grasp_contract_replay.py
+기록된 후보와 개폐 대칭을 고정해 과거 설정의 명령을 먼저 재구성하고, 현재 설정의
+TCP/플랜지 목표·개방 명령 비율·floor/scene 기각을 비교하는 오프라인 도구다.
+추론·전체 후보 재선정·IK·native preflight·실로봇 연결은 수행하지 않는다.
+현재 설정의 검출기 기본값과 실제 실행 CLI override가 다를 수 있어 --detector가
+있다. 아래 명령의 override는 재생 메모리에만 반영하며 설정 파일을 쓰지 않는다.
+
+PYTHONDONTWRITEBYTECODE=1 /home/user/miniconda3/envs/foundgrasp/bin/python scripts/replay_grasp_contract.py --run-dir outputs/20261124_121520_975354_foundgrasp_scale --config configs/scale_pilot.yaml --detector foundgrasp --output outputs/p0_contract_review_20261202/baseline_comparison.json
+
+결과: 12건의 과거 명령 재구성 일치. 저울 증가 10건은 현재 extra50의 floor 후 TCP
+목표가 전부 기록과 같지만, TCP203→197로 플랜지 목표가6mm 달라지고 stroke100→120로
+모터 개방 비율이 달라진다. 현행 scene reject는 10건 모두 기각한다.
+실측 TCP197/stroke120을 과거 값으로 되돌리라는 결론이 아니다. 과거 물리적 개방 폭과
+무충돌 여부는 이 기록으로 확정할 수 없다. P0 전체 해결 또는 완전 복원은 아직 아니다.
+
+새 검사 및 관련 geometry/collision audit 테스트 32 passed. 실물 성능 검증이 아니다.
+실행 코드·기본 설정·활성 calibration은 변경하지 않았다. 원본 기록의 해시도 유지됐다.
+P3 참고: 최종100mm 접근이 정지→정지이고 명령 가속도1800mm/s²라면, jerk를 무시한
+이상적 peak도 sqrt(1800*100)≈424mm/s다. 설정900mm/s가 실제 도달 속도는 아니다.
+
+14. 승인된 P0 첫 변경 적용 — 2026-12-02
+
+사용자가 새 점군 검사를 기록 전용으로 전환하는 첫 변경에 '그래'라고 명시 승인했다.
+위 13절의 '검토안 미적용'은 과거 상태다. 현재 기본 설정은 report이며, 이 변경의
+승인을 다시 묻지 않는다. 다음 우선순위는 P3이고, 추가 동작 변경은 계속 하나씩 논의한다.
+
+실행 변경은 다음 세 파일로 한정했다.
+  configs/default.yaml: execution_collision.insertion_policy reject → report.
+  efg/execution_geometry.py: report 지원. 겹침이 있어도 유효 후보/목표는 유지하고,
+    clear=false와 점 개수를 그대로 기록. enforced=false, backoff_m=0.
+  efg/demo.py: report 결과를 '점군 진단'으로 표시. 무충돌 통과로 표현하지 않음.
+명시적인 reject/trim, 잘못된 입력·좌표·depth 검사, 바닥 제한, IK/native preflight,
+C31 처리와 보호, 접근/후퇴 블렌딩 설정은 그대로다. 삽입50/NMS/캘리브레이션/TCP197/
+stroke120/속도도 그대로다. 기본 설정을 상속한 benchmark와 scale_pilot은 report,
+trim_trial과 rigid_validation의 명시 정책은 각각 trim/reject로 유지됐다.
+
+검증 자료: outputs/p0_report_policy_20261202/
+  before.json, before/: 적용 직전 미커밋 상태를 포함한 해시/파일 보존.
+  applied_change.patch: 이 변경의 실행 소스·기본 설정·문서·일부 테스트 diff.
+    tests/test_cycle_replanning.py의 추가 검사는 이 patch에 포함되지 않으며
+    applied_replay.json의 changed_source_files에는 포함되어 있다.
+  verify_applied_policy.py, applied_replay.json: 변경 후 실제 모듈로 16개 저장 후보 풀 재생.
+  after_contract_comparison.json: 이전12건 명령 비교. 저울 증가10건의 scene 기각10→0.
+16개 모두 scene 적용 전의 후보번호·개폐 대칭·개방 폭·grasp/pre/lift 목표가 유지되고,
+관측 간섭은 clear=false로 남았다. 같은 장면의 명시 reject는 계속 기각했다.
+추론 재실행·IK·컨트롤러 검사·장비 연결은 하지 않은 오프라인 비교다.
+실행 설정 차이가 policy 한 항목뿐이고, 다른 소스 및 활성 보정 해시는 유지됐음을 확인했다.
+
+관련8개 테스트 파일 266 passed, 기존 dependency deprecation warning 2개.
+git diff --check 통과. docs/guide.md와 관련 테스트를 갱신했다.
+이는 승인된 P0 첫 변경의 소프트웨어 검증 완료이며, P0 전체 복원이나 실제 충돌·C31·
+파지 성능 해결을 뜻하지 않는다. 실물 확인/로봇 연결/이동은 하지 않았다.
+
+15. P3 첫 비교 준비 — 2026-12-02
+
+최신 사용자 지시: '진행해 내가 테스트 할 필요가 있기 전까지'. 이에 따라 추가 확인
+질문 없이 소프트웨어 수정과 오프라인 검사를 진행했다. 장비 연결·실물 동작은 하지 않았다.
+P0→P3→P1→P2 순서, F/T 없음, 삽입/NMS/보정/치수 보존 조건은 계속 유효하다.
+
+확인된 사실: outputs/20261124_121520_975354_foundgrasp_scale/manifest.json에는
+pregrasp_blend_radius_mm=20, 현재 공유 기본값은0이다. 그 기본 정지는 직선 핑거
+검사에 맞추기 위한 것이었다. 후퇴 정지의 C31 및 상승→조인트 정지의 C24 이력과
+구분한다. 과거20mm 성공은 현재 구성에서 무충돌/속도 개선을 보증하지 않는다.
+
+이번 변경:
+  configs/p3_approach_blend.yaml 신규: scale_pilot 상속, FoundGrasp, pre 연결20mm,
+    저울 비활성, runner once/1회 한도. 비교 대조군은 동일 설정에서 pre 연결0mm만 변경.
+  efg/demo.py: report 진단만 양수 pre 연결을 허용. reject/trim/정책 생략은 여전히
+    직선검사를 위해0을 요구하고, 음수/NaN/Inf 반경은 연결 전 오류. 곡선 미검사를 표시.
+  efg/execution_geometry.py: configured_pregrasp_blend_radius_mm와
+    blended_entry_modeled=false 메타데이터를 추가. 명목 직선만 검사함을 명시.
+  docs/guide.md: 오래된 '기본20mm' 설명을0으로 정정하고 비교 조건·제약을 기록.
+  tests/test_config.py, test_cycle_replanning.py, test_execution_geometry.py,
+    test_motion_blend.py: profile 차이, 허용/거부 정책, 폭 확인 전 최종 접근 금지 검사.
+
+공유 default/benchmark/scale_pilot 설정은 그대로다. 파지 목표·추가50mm·NMS·보정·
+TCP197·stroke120·속도 상한·그리퍼 폭 도착 확인·파지점/후퇴/상승/릴리즈 정지는 유지.
+native preflight/retiming과 C31 보호/오류 처리도 유지한다. 반경이 바뀌면 native 검사
+결과와 수락 속도가 달라질 수 있으므로 명령 생성 비교를 실제 모션 동등성으로 쓰지 않는다.
+폭 조절이 늦으면20mm에서도 pre에서 멈출 수 있고, 접근 곡선은 점군 검사 범위 밖이다.
+
+자료: outputs/p3_approach_review_20261202/
+  before.json, before/: 이번 수정 직전 해시/해당 파일 보존.
+  verify_approach.py, approach_replay.json: 저장16개 풀의0/20mm 비교.
+    후보·대칭·개방 폭·grasp/pre/lift 목표 및 직선 진단 수치 일치.
+    명목 접근 명령은 첫 반경-1(정지)→20만 다르고 최종 정확 정지는 그대로.
+    시작 TCP는 저장 카메라 자세와 현재 TCP/보정으로 재구성한 값이다.
+    추론·IK/native 검사·실제 궤적/속도 측정은 하지 않았다.
+  trial_pre20/config.json, control_pre0/config.json: 실제 실행은 아직 하지 않은
+    runner용 준비 설정. 두 파일 차이는 pre 연결 반경뿐. runner_events.jsonl 없음.
+    RunnerController에 메모리 내 합성 완료를 넣어1회 종료를 확인했다. 실물 검증 아님.
+
+관련8파일305 passed(기존 dependency deprecation warning2). git diff --check 통과.
+활성 보정 해시와 공유 설정도 유지됐다. 아직 실제 시간 절약·C31 감소·MPPH 향상 없음.
+
+다음 필요 단계는 이 변경에 한정한 실물 기능 확인이다. 사용자에게 명령을 안내하되
+에이전트가 실행하지 않는다. 초기 홈 이동, 파지·이송·개방, 정상 종료 홈 복귀가 포함된다.
+로봇 초기화 중 그리퍼 연결도 동작을 포함하므로 단순 읽기 테스트라고 부르면 안 된다.
+
+PYTHONDONTWRITEBYTECODE=1 /home/user/miniconda3/envs/foundgrasp/bin/python -m efg.experiment_runner --run-dir outputs/p3_approach_review_20261202/trial_pre20 --backend hardware
+
+최초1회는 접근 끊김/접촉·C31/파지점 도착과 파지를 관찰하는 기능 확인이다.
+한 번 성공해도 기본값 승격/실제 MPPH 개선을 확정하지 않는다. 정량 시간 비교가 필요하면
+동일 조건의 control_pre0와 비교한다. 별도 재측정/캘리브레이션 반복을 요구하지 않는다.
+run.py 직접 실행은 _console의1회 한도를 적용하지 않으므로 이 비교의 실행기로 쓰지 않는다.
+이 준비 후에는 사용자의 실물 결과/후속 지시 없이 기본 반경이나 다른 파라미터를 바꾸지 않는다.
+
+16. 사용자 실물 결과 및 후속 분석 — 2026-12-02
+
+사용자는 이전보다 다소 부드러워졌고 실제 파지·이송은 되며 큰 충돌은 아직 보지
+못했다고 보고했다. 약7번째 들어 올릴 때 중단, 구간 사이 가감속 끊김, 정상 저울인데
+불안정 메시지로 중단되는 경우를 보고했다. 그 뒤 Studio 오류 문구를 제공했다:
+  C31, Joint ID2, theoretical torque -40.452 N·m, actual -61.707 N·m
+  sensitivity3, TCP payload1.941kg, CoM[6.8,1.09,47.9]mm, mounting[0,0]deg
+  controller timestamp2026-12-02 13:14:07, robotSN XS130511J56A0C.
+이 시각은 아래14:08호스트 기록과 다르며 시계 대응은 미확인이다. 제공된 수치는 사용자
+오류 자료로 저장했으며 로봇에 새로 연결하여 읽은 값이 아니다. 토크 차이-21.255N·m만으로
+접촉/하중모델/가속 중 어느 원인인지 확정하거나 외력을 환산하지 않는다.
+
+실제 실행 확인(중요: P3 준비 설정과 연속 실행 설정이 달랐다):
+  outputs/20261202_140609_foundgrasp/
+    p3_approach_blend, 반경20, 저울off, 1회 완료.
+    outputs/p3_approach_review_20261202/trial_pre20/runner_events.jsonl 생성됨.
+    정상 release까지 도달, scan→release8.642초. 저울없으므로 자동파지성공판정은 없음.
+    15절의 trial 미실행 상태는 이제 과거다. 같은 run-dir는 이벤트 파일이 있어 재사용 금지.
+  outputs/20261202_140713_464862_foundgrasp_scale/
+    scale_pilot, 반경0, 저울on. 첫baseline에서10초timeout, 닫힘 미실행.
+  outputs/20261202_140750_870094_foundgrasp_scale/
+    scale_pilot, 반경0, 저울on. 총7건 중1~6은이송완료+저울증가,7은닫힘ACK후 '복귀 이동' 중단.
+    이 연속 결과를20mm연결 반복 검증으로 보고하면 안 된다.
+
+저울 raw는10개 모두03050bff2a06, UNDER_ZERO, -4473.554749g(oz단위변환), 변동폭0g.
+기존 parser/tracker로 상태기각이 그대로 재현된다. tolerance2g나 시간window 문제로
+판단하지 않는다. 다음 실행은0gbaseline을 받고6회증가를 기록했다. 왜 장치가UNDER_ZERO를
+보냈는지는 기록만으로 확정하지 않으며, 사용자의 저울고장/오조작으로 단정하지 않는다.
+
+7번째 중단: 해당manifest의 motion/transfer_plan/demo/scale 해시가 분석 직전 소스와 일치.
+복귀정지 barrier가 적용되어 다음 상승/조인트 명령이 전송되기 전 중단한 경로다.
+RRD는캐시관절→로컬FK10Hz기록이며 fault순간의 SDK TCP스냅샷은 아니다.
+파지목표XYZ[391.725,-252.376,58.175]mm, 마지막저장XYZ[396.587,-255.066,78.085]mm,
+명목후퇴축투영진행20.640mm. 마지막샘플05:08:59.551UTC, Stopped05:08:59.648UTC.
+최종보호정지자세/정확한발생순간은미기록. 모델FK의20.6mm를실측정지거리로쓰지않는다.
+첫후퇴는100mm,명목속도상한900mm/s/가속도1800mm/s²이며 실제native감속명령은미기록.
+tcp_payload 설정은기본cfg에서주석이므로 실행기가 덮어쓰지않고, 잡힌물체질량의온라인
+추정/페이로드갱신은없다. 제어기1.941kg이틀렸다는결론은아니다.
+
+이번 소프트웨어 수정(동작·설정은 유지):
+  efg/scale.py: 마지막수신UNDER_ZERO/음수무게/수신개수를 timeout에 명시.
+    기타상태도 마지막status를붙인다. 기존기각,10초대기,신규유효창회복은유지.
+  efg/motion.py: 이송 RuntimeError원문을 metrics.failure_message에 보존.
+  efg/demo.py: 원문을abort사유에 포함하여 CLI delivery결과/console에 남기고 RRD에도저장.
+  tests/test_scale.py,test_stopped_transfer.py,test_demo_camera.py 검사추가.
+관련7파일391passed,기존dependencywarning2. 장비연결/초기화/에러해제/이동없음.
+삽입,NMS,보정,민감도,payload,모션파라미터,저울판정기준변경없음.
+
+자료: outputs/post_trial_review_20261202/
+  before.json,before/,applied_change.patch,validation.json
+  user_controller_fault.json: 사용자오류원문구조화
+  scale_timeout_analysis.json: 실제raw10개재생
+  retreat_observation.json: RRD단계/후반자세와확인한6회증가
+  retreat_acceleration_proposal_not_applied.json: 첫후퇴가속만1800→900비교안(미적용)
+    C31이난반경0조건을기준으로 한변수만비교해야한다.20mm전환도동시에하면원인분리가안된다.
+    100mm정지→정지의jerk없는이상시간은.471→.667초(+.195초)이지만실측택타임예측아님.
+    명목명령비교는가속도만달라짐을확인. 실제IK/native retiming/실물C31효과는미검증.
+다음논의는첫탈출가속을분리해서확인할지이며, 아직이비교안을기본설정에적용하지않았다.
+큰충돌이없다는관찰만으로미세걸림을배제하지말고,순응제어부재를원인으로단정하지말것.
+
+17. 첫 후퇴 가속도 비교 승인·준비 — 2026-12-02
+
+사용자가16절의 첫후퇴가속도1800→900 비교안에 '그래'라고 승인했으며, 여전히궤적사이
+끊김이있다고보고하고 파지테스트를하면되는지물었다. 승인을다시묻지않는다.
+
+configs/p3_retreat_accel.yaml 신규. base scale_pilot, detector FoundGrasp,
+pregrasp_blend_radius_mm=0(중단실행조건고정), lift_acc_mm_s2=900, 저울off,
+runner once/1회한도. 공유default/scale_pilot의가속1800은유지했다.
+이키는첫grasp→pre 복귀가속도이며그뒤상승은reorient_acc_mm_s2=1800을유지한다.
+삽입/NMS/보정/파지목표/속도상한/보호정지/후퇴및상승정지조건변경없음.
+기존efg 실행코드는이번턴에수정하지않았다. 앞선오류메시지/저장수정은계속적용된다.
+tests/test_config.py에상속및명령불변검사추가, 관련3파일109passed.
+
+outputs/p3_retreat_accel_20261202/에before.json/before/, command_comparison.json,
+validation.json/applied_change.patch, trial_acc900/config.json을보존했다.
+실제앞선7개장면의목표로684개기하경로후보의명목명령을비교하여첫복귀가속도만달라지고
+접근·뒤상승·조인트명령/반경/목표가같음을확인했다. 추론/IK/native preflight/실물검증은아님.
+RunnerController에메모리내합성완료를넣어1회종료를확인. 실제runner_events.jsonl은없음.
+로봇/그리퍼/카메라/저울연결및C31해제/동작은하지않았다.
+
+사용자가정상대기상태에서실행할명령(에이전트실행금지):
+cd /home/user/exp_foundgrasp
+/home/user/miniconda3/envs/foundgrasp/bin/python -m efg.experiment_runner --run-dir outputs/p3_retreat_accel_20261202/trial_acc900 --backend hardware
+
+이명령은초기홈·실제파지/이송1회·정상종료홈복귀를포함한다. 저울은사용하지않는다.
+남아있는C31을자동해제하지않고연결시차단한다. 과거20mm실험폴더나기본run.py명령과
+혼동하지않도록위의새실행폴더를안내한다. 한번사용하면동일폴더이벤트는덮어쓰지않는다.
+관찰은잡은직후출발충격/접촉/C31및실제이송이다. 구간사이정지는이번에도유지하며
+1회성공으로재발률/속도/MPPH개선확정금지. 끊김개선은계속우선과제이며후퇴안정성과분리해진행한다.
+
+18. 릴리즈 높이/저울 자동 영점/후퇴 중간 정지 — 2026-12-02
+
+사용자는 놓는 높이를 약100mm 올려야 한다고 요청했고, 파지/목적지 배치가 로봇에
+불리하면 조정할 의향이 있다고 했다. 후퇴가 pre-grasp로 복귀한 뒤 또 올라가는
+동작임을 지적하며 불필요한 동작을 줄이자고 했다. 자동 영점도 요청했다.
+기존 삽입/NMS/보정 유지, F/T없음, 하나씩 변경·검증 조건은 유효하다.
+
+새 실행 사실:
+  outputs/20261202_142649_395719_foundgrasp_scale: RobotSetupError, 파지0회.
+  outputs/20261202_142706_173404_foundgrasp_scale: 기본가속1800/저울on,
+    baseline0g 후1회제어완료, post -2168.739g UNDER_ZERO로 판정보류.
+    사용자에게 확인한 결과 '통·물체를 내렸음'이라고 답했다. 기기고장으로단정금지.
+    그 post판정 중 영점을바꾸면 기존baseline과비교가훼손되므로 자동복구하지않는다.
+  outputs/20261202_142806_291698_foundgrasp_scale: 기본가속1800/저울on,
+    baseline10개모두03050bff1200, -51.029141625g UNDER_ZERO, 변동0g, close0회.
+    사용자가붙여준11.69초/저울대기7.90초로그는이실행이다.
+  outputs/20261202_142907_foundgrasp: p3_retreat_accel/가속900/저울off,
+    정상1회제어완료+홈복귀, runner finished/max_attempts/fault없음.
+    runner의scan→release8.2565초. 실물물체운반자동판정은없음.
+    outputs/p3_retreat_accel_20261202/trial_acc900/는이제사용됨. 재사용금지.
+
+릴리즈 높이 변경(별도프로필만활성):
+  configs/p3_place_height.yaml: p3_retreat_accel상속, drop.height_offset_mm=100.
+  efg/drop_target.py: 초기홈정지후/그리퍼연결전에제어기FK로기존릴리즈TCP를얻어
+    baseZ만+100, XY/RPY유지. 현재TCP와FK가일치해야진행(오프셋중복금지).
+    nativeIK후FK왕복확인/J7한계/계산중상태유지확인. 실패시낮은기존목표로fallback없음.
+    FW2.7.1은ref_angles미지원이므로seed를지정했다고주장하지않음.
+    로컬시각화FK/오프라인IK를실행목표로쓰지않는다. 기존native경로검사계속적용.
+  efg/demo.py: 위결과를해당실행cfg사본에적용, manifest재기록및높이표시.
+    manifest config.drop.height_resolution에원래목표/요청높이/해결관절/TCP보존.
+    기록의path_checked=false는FK/IK해결시점값. 이후기존전체경로검사가별도수행된다.
+  payload_check=true와높이offset병용차단(기존자세토크baseline재사용금지).
+  shareddefault/scale_pilot,삽입50/NMS/보정/속도/후퇴가속외기존설정/정지점유지.
+  outputs/place_height_review_20261202/trial_place_plus100/config.json 준비, 미실행.
+  1회테스트명령(에이전트실행금지):
+    /home/user/miniconda3/envs/foundgrasp/bin/python -m efg.experiment_runner --run-dir outputs/place_height_review_20261202/trial_place_plus100 --backend hardware
+  저울off,가속900,초기홈+1회파지이송+정상종료홈. 실물새릴리즈미검증.
+
+저울자동영점(기능구현,기존프로필모두비활성):
+  sysfs 장치설명만읽음: /dev/hidraw8, VID0922 PID8009,
+  descriptor SHA256 4dcea15499ae472bd6f152c2366867a7bd2b031f79b0b1770eddd422fb439e13.
+  Output report2, bit1=Zero Scale, bit0=Enforced Zero Return 선언확인.
+  USB HID POS1.02 §4.6/6.2.3: https://www.usb.org/sites/default/files/pos1_02.pdf
+  선언지원이실제펌웨어수행을보증하지않는다. actualGET_OUTPUT/쓰기/zero동작미검증.
+  efg/scale_zero.py: 동일device/descriptor확인, 기존Output보고읽고EZR보존,
+    Zero요청후해제. GET_OUTPUT미지원이면추정전송금지. reset/detach/reconnect없음.
+  efg/delivery.py: auto_zero_under_zero=true일때만해당reader선택.
+    새baseline중지속UNDER_ZERO(최소3개/2초,기존tolerance/gap)에서한번만요청.
+    기존전체timeout10초유지, 재시도없음. 입력큐비우고새정상0g창확인후baseline채택.
+    음수값을정상무게로바꾸거나post측정중영점재설정하지않는다. 원시값은그대로보존.
+    delivery_events에요청/명령반환/새0g확인기록. 기존프로필기본false.
+  scripts/check_scale_zero.py: EquipmentLease내에서저울만baseline점검,
+    로봇/그리퍼/카메라연결없음. 현재하중을영점으로잡아도되는상태에서사용자실행.
+    정상양수/0g이면영점명령불필요라고출력하며실제USBzero검증으로치지않는다.
+    outputs/scale_zero/<시각>/에명령/판독보존.
+  현재계정은M25읽기만가능(0640). configs/udev/70-dymo-m25-zero.rules와
+    scripts/setup_dymo_permissions.sh --allow-zero옵션을준비했다.
+    알려진기존M25규칙만read/write0660으로전환. 옵션없으면read-only복귀.
+    알수없는기존규칙덮어쓰기금지. /etc권한규칙/실장치권한은아직변경하지않음.
+  다음저울단독명령(사용자가실행, 에이전트가실행하지않음):
+    sudo bash scripts/setup_dymo_permissions.sh --allow-zero
+    /home/user/miniconda3/envs/foundgrasp/bin/python scripts/check_scale_zero.py
+  사용자'통·물체내림'응답에따라다음새baseline자동영점이타당. 놓은직후판정은보류유지.
+
+후퇴/배치오프라인분석(실행변경없음):
+  최신파지XYZ[380.710,-237.450,38.626]mm, pre[351.425,-239.216,134.226]mm,
+  기존이송하한+여유260mm. 기록RRD의cachedFKplateau는260.24mm부근.
+  두구간총225.774mm, 같은upper직선223.309mm, 차이2.465mm.
+  접근축기울기17.061도. 두번째상승삭제시높이부족, 바로수직상승시초기탈출경로변경.
+  주요개선후보는pre에서정지·재가속을없애는것. 기존Cartesian상승→joint전환정지는
+    C24이력때문에별개로유지하는안을논의해야한다. 아직블렌딩/후퇴경로를바꾸지않음.
+  TCP197로localFK:home[283.865,-205.087,388.373],drop[441.827,256.746,245.643]mm.
+  +100목표높이모델추정345.643mm(실행은native계산). home/drop거리508.541mm,
+    drop수평반경511.008mm, 최신grasp수평반경448.690mm.
+  목적지통을base/파지통쪽으로가깝게하는안은거리/관절이동감소비교후보.
+    이수치만으로토크/특이점/C31원인확정불가. 첫후퇴C31을drop위치만으로설명금지.
+
+검증: 관련10파일451passed,기존dependencywarning2, bash -n 및 git diff --check통과.
+mock/HID가짜전송검사뿐이며실물height/zero/연속모션효과검증아님.
+새파일tests/test_drop_target.py,test_scale_zero.py, 기존test_demo_camera의초기화분기검사추가.
+자료outputs/place_height_review_20261202/:before.json/before/,motion_layout_analysis.json,
+scale_zero_capability.json,trial_place_plus100/config.json,applied_change.patch,validation.json.
+장비드라이버를열거나로봇구동/저울명령전송/권한변경하지않았다. sysfs읽기만수행했다.
+
+19. 저울 단독 점검 결과 — 2026-12-02 14:48 KST
+
+사용자가 scripts/check_scale_zero.py를 실행하고 정상0g/영점명령불필요를 보고했다.
+outputs/scale_zero/20261202_144807_927724/ 원시로그 확인: ZERO 2표본,
+1.008초창, 변동0g, 오류없음, auto_zero_requested=0. 따라서 정상baseline확보만
+확인됐고 USB영점명령지원/실행은미검증이다. 일부러음수를만드는재시험을요구하지않음.
+현재sysfs상M25권한0660/계정쓰기허용확인. 에이전트가권한을변경한것은아니다.
+outputs/place_height_review_20261202/scale_zero_check_result.json에결과기록.
+다음은준비된trial_place_plus100로놓는높이+100mm 1회확인. config.json과
+configs/p3_place_height.yaml 일치, runner_events.jsonl없음(안내직전).
+저울off/첫후퇴900/후퇴및상승정지유지. 성공한14:29시험에서최종릴리즈높이만변경.
+후퇴연속화는아직제안단계이며적용하지않았다. 에이전트의기기명령전송없음.
+
+20. 높이 성공 확인 및 통합 시험 준비 — 2026-12-02
+
+최신 사용자 지시가 앞선 '하나씩 시험'보다 우선한다:
+  '개입하는 횟수를 줄이게 더 많이 구현 뒤에 한 번에 ... 한번에 테스트해도 돼.'
+  목표와 논리적/학술적 타당성, Occam's razor를 계속 상기할 것.
+  이어서 불필요한 빌드/테스트가 너무 많고 사이클이 길다고 지적하며 꼭 필요한 검사만 요구.
+관련 변경은 묶고, 이미 통과한 광범위 검사/저장 장면 재생을 반복하지 않는다.
+기존 파지 보존, 속도/접촉/C31/상승 실패 감소, 실제 처리량 향상이 목표다.
+먼저 코드로 확인된 불필요한 정지와 저울 처리를 개선한다. F/T 없는 복잡한 순응 제어의
+필요성이나 C31 원인을 미리 단정하지 않는다. 삽입/NMS/보정/치수 보존은 계속 유효하다.
+
+사용자 '잘 돼' 및 실제 실행 확인:
+  outputs/20261202_144902_foundgrasp, p3_place_height, scaleoff, 첫후퇴가속900.
+  native 릴리즈 TCP 기준 Z243.509674→요청343.509674→FK343.509949mm.
+  정상1회이송/홈복귀, runner finished/max_attempts/fault없음.
+  scan→release9.222337초, 복귀·상승1.913391초. 다른 파지 장면과의 시간 인과 비교는 아님.
+  outputs/place_height_review_20261202/trial_place_plus100/ 사용됨. 재사용금지.
+  1회 기능 확인이지 C31 재발률/MPPH 개선 증명은 아니다.
+
+적용한 동작/기록 변경:
+  efg/transfer_plan.py: first_retreat_blend_radius_mm 선택적 첫코너 override.
+    미지정시 기존 retreat_blend_radius_mm 사용. 뒤쪽 자세전환 guard 반경은 기존키 유지.
+  configs/p3_retreat_blend.yaml: p3_place_height 상속, 첫코너10mm만 요청.
+    인접 구간길이 제한으로 실제 요청반경이 더 작을 수 있다.
+    목표/높이는 유지하지만 코너 근처 실제 경로는 둥글게 바뀐다. 무충돌 보장 아님.
+  efg/motion.py: 연결 후속 Cartesian 명령 전 오류/상태/mode/실측J7 확인.
+    pre에서 도착/정지를 기다리지 않는다. 이미 관측된 오류면 다음명령 미전송.
+    명령들이 큐에 들어간 뒤 발생한 C31을 이 조회로 예방한다고 주장하지 않는다.
+    상승 끝→joint 도착/빈큐/정지 barrier와 실측자세 native재검사는 유지한다.
+    실제전송 명령/속도·가속도상한/반경/반환값/전송시점 및 실패단계를 metrics에 보존.
+  efg/demo.py: 적용반경 출력/RRD, native수락계획 및 전송기록을 runner metadata로 저장.
+    transfer_plan은 닫기 전 계획, transfer_execution.submitted_commands는 최종전송값.
+    조인트 상방재검사 감속도 후자에 반영. 속도상한은 실측속도가 아니다.
+
+통합 설정과 사용자의 다음 실행:
+  configs/p3_integrated.yaml: 접근20/첫후퇴10/첫후퇴가속900/릴리즈+100,
+    scaleon/측정병행/auto_zero_under_zero=true, continuous, max_attempts10,
+    max_no_candidates1/max_consecutive_failures1. shareddefault는변경없음.
+  scripts/run_integrated_trial.py: 매번 outputs/p3_integrated/<시각>/config.json 생성,
+    기존 experiment_runner hardware 실행. 과거 폴더 재사용/수동json편집 불필요.
+  /home/user/miniconda3/envs/foundgrasp/bin/python scripts/run_integrated_trial.py
+  초기홈/실제파지·이송최대10회/정상종료홈 포함. 오류/판정보류시 기존중단 유지.
+  측정중 통/적재물을 저울에서 내리지 않는다. 사후판정 중 자동영점은 금지.
+  정상0g 판독만 확인됐으며 USB자동영점 명령은 아직 실장치에서 확인되지 않았다.
+  통합시험이므로 개별변경의 효과를 분리한 실험이 아니며, 반복성/처리량 확정금지.
+  첫연결 단독1회 폴더/실험을 더 요구하지 않는다. 현재 통합 실물시험은 미실행.
+
+검증 범위/자료:
+  outputs/p3_retreat_blend_review_20261202/before.json,before/,
+    place_height_result.json,applied_change.patch,validation.json.
+  첫연결 구현 시 관련12파일499passed(기존dependencywarning2); 사용자가 검사축소를
+    요청하기 전 실행한 결과. 이후 통합/기록 변경은 관련핵심15개만0.62초에 통과.
+  검사내용: 움직이는중 후속큐잉/오류시차단/상방정지후joint/최종명령기록/10회한도.
+  새 실행스크립트는 --help만 실행, 장비연결/명령전송 없음.
+  소프트웨어 검사로 실제 속도/접촉/C31 해결을 판단하지 않는다.
+  기존 미커밋 변경 보존, shared설정/삽입/NMS/활성보정 유지, commit/push없음.
+
+21. 통합 시험 C31 재발·접촉 관찰 — 2026-12-02
+
+사용자가 통합실행 로그와 C31 두 건을 공유했다:
+  첨부 /home/user/.codex/attachments/880b0f87-f8dd-4534-b16d-1ae6d1df5883/Pasted text.txt
+  controller 14:04:21, joint2 theoretical -32.783 / actual +48.776 N·m, 차이+81.559.
+  controller 14:05:26, joint2 theoretical -30.18 / actual +27.353 N·m, 차이+57.533.
+  양쪽 sensitivity3, TCPpayload1.941kg, CoM[6.8,1.09,47.9]mm, mounting[0,0].
+  controller시각과 host시각은 다름. 위 잔차를 실제 접촉력이나 무시 가능한 힘으로 환산금지.
+사용자는 관찰 질문에 '걸림·눌림이 보였음'이라고 답했다. 이어 '엄청 심한 충돌이
+아니라 무시해도 될 것 같은데'라고 했다. 실제 접촉을 동반한 C31 사례이며 순수한
+오검출로 단정하거나 감도저하/자동해제·재이동을 적용하지 않았다.
+접촉이 핑거/그리퍼인지 잡힌물체인지 구분하는 질문은 답변 대기 중이다.
+접촉주체에 따라 접근/닫힘과 파지후탈출 수정이 달라지므로 아직 기하변경하지 않았다.
+
+실제 저장기록:
+  runner outputs/p3_integrated/20261202_145837_728002/
+  data outputs/20261202_145837_967836_foundgrasp_scale/
+    1,2회 이송완료+저울증가566.990/204.117g, 3회 닫힘ACK 후 C31.
+    실패grasp XYZ[417.882646,-143.005065,27.835067]mm.
+    첨부의 중단후native TCP[418.339752,-142.516876,30.587376]mm.
+    명목grasp와 차이 norm2.832mm, Z+2.752mm, 계획후퇴축투영2.658mm.
+    이는 실제동기화된 이동거리/최대진행거리 아님. 제어기 반응/반동 가능성도 있어
+    중단후읽기와명목목표의 차이로만 보고한다.
+  runner outputs/p3_integrated/20261202_145940_907688/
+  data outputs/20261202_145941_159583_foundgrasp_scale/
+    1,2회 이송완료+저울증가337.359/116.233g, 3회 닫힘ACK 후 C31.
+    실패grasp XYZ[421.675577,-130.317579,21.532160]mm.
+    두번째중단nativeTCP는runner에저장되지 않았고 추가조회하지 않았다.
+  총4건도착감지/2건C31. 독립반복통계/GSR/MPPH로확정하지않음.
+  모든6건 첫후퇴 native수락상한720mm/s,576mm/s²(설정900에서retiming).
+    뒤상승800/1152, 반경10, upperZ260. 실패두건Cartesian2개만전송, joint미전송.
+    복귀·상승구간시간 첫실패0.231초/두번째0.034초. pre연결코너 도달전 초기문제.
+    metrics의 '상승 이동'은 upper도착대기의 구간명으로, 두번째상승중이었다는뜻아님.
+  저울정상baseline/측정병행 작동. auto_zero_requested두실행모두0; USB영점미검증유지.
+
+해석/다음방향:
+  속도연결과저울대기는핵심접촉을해결하지못했다. 목적지높이/조인트이송보다
+  초기탈출의걸림을우선. 현재검사는잡힌물체의복잡한탈출/맞물림을모델링하지않음.
+  감속은접촉이커지는속도를줄일가설이지걸림해결보장이아님. 수직탈출도자동정답아님.
+  접촉부위가확인되기전 삽입축소/임의Z이동/바닥보정/일괄후보기각으로대응하지않음.
+  같은설정추가반복시험불필요하다고안내함. 이번턴실행코드/설정변경·테스트추가없음.
+
+제어기조사:
+  공식Studio문서 Collision Rebound는충돌후뒤로물러나는기능이다.
+  https://docs.usermanual.ufactory.cc/user_manual/ufactoryStudio/7.settings.html
+  로컬SDK set_collision_rebound는FW>=1.2.11로명시. 현재실장치설정은미조회/미변경.
+  이것은무정지순응이아니며F/T기반admittance와구분. 상자속자동반동의적합성미검증.
+  공식전류/동역학기반충돌설명도확인함:
+  https://docs.supportarticle.ufactory.cc/support_articles/developer/collision-detection-in-ufactory-robotic-arms-current-and-dynamic-model-based-feature.html
+  로그의 'ControllerError had clean'은SDK report에서error가0으로바뀔때의출력.
+    이문구만으로호출주체/원인을판단못함. 실패cleanup경로에서새자동해제호출은못찾음.
+    legacy robot.py의다른helper에는clear가있으나이번transfer실행은직접MotionCommand.
+
+자료 outputs/p3_contact_review_20261202/analysis.json:
+  6건요약/실제전송명령/원시파일hash/사용자C31/접촉관찰/첫중단native좌표비교보존.
+  실패전두RGB후보영상도확인했으나가림/겹침으로실제접촉부위확정불가.
+  기기연결/구동/오류해제/설정변경없음. 필요한관찰답변후맞는수정만진행할것.
+
+22. 접촉부위 미확정에 따른 최소 후퇴 변경 — 2026-12-02
+
+사용자가 핑거/잡힌물체 접촉을 '둘을 구분하기 어려움'이라고 답했다.
+접촉관찰 자체는유효하며, 방향/대상을추정해새기하를만들지않는다. 추가관찰질문없음.
+사용자의 기존 묶음구현/개입최소화 지시에 따라 다음 시험을 준비했다.
+
+변경:
+  configs/p3_gentle_retreat.yaml 신규, p3_integrated상속.
+    robot.retreat_speed_mm_s=150, lift_acc_mm_s2=300.
+    기존첫후퇴100mm의명목상한만변경. 파지/삽입/경로방향/반경/후속명목상한은유지.
+    새로운중간정지/경유점을추가하지않음. 이값은최적값/힘제어값아닌보수적비교값.
+    이전실패시실제수락상한720/576은manifest/runner기록이며설정900/900과구분.
+    native검사와연결구간retiming때문에이번수락상한/선택경로는아직미확정.
+  scripts/run_integrated_trial.py는새프로파일사용,설정경로/실제설정상한출력.
+    이전p3_integrated.yaml/default/scale_pilot/benchmark는변경하지않음.
+    사용자는동일명령한줄,매번새폴더,최대10회. 기존오류/미확정중단조건유지.
+  efg/motion.py: 기존C31상세/중단TCP·관절조회결과를metrics.fault_snapshot에도저장.
+    정상동작중추가하드웨어조회/스레드없음. 기존진단조회횟수유지,오류조회실패도기록.
+    좌표SDK회신은repr로보존하여잘못된값도JSON기록을망가뜨리지않음.
+    stage는대기목표구간명일뿐현재명령판정아님; 중단후스냅샷을힘/충돌순간으로해석금지.
+    기존C31차단/정지/해제금지유지. 반동/페이로드/민감도변경없음.
+
+검증은추가저장분기검사12건0.38초와기존6개실행목표명목명령비교만수행.
+후자는첫후퇴속도/가속만차이,접근/나머지명령일치. 재추론/native검사/실물검증은아님.
+큰suite/빌드/전체장면검사반복없음. launcher --help만실행. 기기연결/이동없음.
+자료 outputs/p3_gentle_retreat_20261202/:before.json,before/,command_comparison.json,
+checks.log,applied_change.patch,validation.json. 기존미커밋보존/commit없음.
+
+다음사용자명령:
+  /home/user/miniconda3/envs/foundgrasp/bin/python scripts/run_integrated_trial.py
+이시험에서같은초기걸림이재발하면계속감속하거나C31을무시하지않는다.
+걸린기하를바꾸지않고동적부담만낮추는방법의한계로보고다음대응을논의한다.
+아직초기접촉/C31해결·MPPH향상확정없음. 통은사후측정완료까지저울에유지.
+
+23. 속도 요청과 후속 gentle 실행 확인 — 2026-12-02
+
+사용자는 충돌 감도1 및 접근·이송 증속을 명시 요청했다. 이전 금지 문구를 새 요청보다
+우선하는 승인 제한으로 해석하지 말 것. 다만 앞선 실제 걸림 관찰과 아래 초기 C31
+재발을 근거로 감도저하와 증속의 동시 적용을 거절하고, 일부 구간 가속도만 변경했다.
+자동 승인 심사에서 거절된 것이 아니다. 감도는 조회/설정하지 않았으므로 현재 실측값
+확인이라고 쓰지 않는다. 앞서 사용자가 공유한 오류의 감도는3이었다.
+
+새 gentle 실행(첫 후퇴 명목150/300, 실제 전송120mm/s·192mm/s²):
+  outputs/p3_integrated/20261202_150843_557281 및 150903_623267:
+    기존 C31이 남아 시작 차단, 새 파지 없음.
+  150929_040348: 1회 저울+79.379g, 2회 제어완료지만 증가0g으로 중단.
+  151026_431632: 1회 저울+102.058g, 2회 닫힘 후 초기 후퇴 C31 재발.
+    복귀·상승 기록0.032862초, Cartesian2개 전송, 조인트 미전송.
+    native fault [joint2, theoretical -18.917442, actual +22.981001]N·m.
+    중단후TCP [373.399872,-73.183975,41.558422,175.208947,11.178865,80.250417]mm/deg.
+    이 실행의 접촉부위/순간에 대한 새 육안 관찰은 없음. 감속으로 C31이 없어지지는 않았다.
+  151106_190809: 1회 제어완료지만 저울 증가0g으로 중단.
+  완료된 4개 모션에서 접근2.16~2.24초, 복귀·상승2.56~2.81초,
+    조인트이송1.36~1.54초. 장면이 달라 감속 전후의 통제된 인과 비교는 아님.
+
+이번 부분 적용:
+  configs/p3_faster_transfer.yaml 신규, p3_gentle_retreat 상속.
+    robot.travel_acc_mm_s2: 1800→2160 (홈→pre-grasp 명령)
+    drop.joint_acc_deg_s2: 350→420 (상방 정지 확인 뒤 릴리즈 조인트 명령)
+  scripts/run_integrated_trial.py 기본 프로파일을 위 파일로 변경, 적용 상한 출력 추가.
+  두 구간의 가속도 상한을 각각20% 높이는 비교값이다. 속도 상한 자체는 유지.
+  최종 접근/첫 후퇴 명목 상한·파지 목표·삽입50/NMS/보정·보호 처리는 그대로다.
+  실제 블렌딩/경로 선택/native retiming 결과는 실행 때 달라질 수 있고, 이 변경으로
+  시간 단축/C31 감소/안전을 확인했다고 주장하지 않는다. 기존 gentle 비교 파일도 보존.
+  기기 연결/설정/이동/오류해제 없음. 새 하드웨어 테스트는 실행하지 않았다.
+  확인은 상속 후 설정 차이가 위2항목(+프로파일 경로)인지 및 launcher 구문만 검사.
+  단위 테스트/빌드/전체 재생은 반복하지 않았다.
+  자료 outputs/p3_faster_transfer_20261202/: before/, before_config.json,
+    latest_runs.json, validation.json. 원래 실행 로그는 수정하지 않았다.
+
+
+24. 공개 실행 코드 조사와 실행 순서 개선 — 2026-12-02
+
+사용자는 waypoint/구간 구분/구간별 정지가 원인일 수 있다고 지적하고, 실제 로봇에서
+비슷한 작업을 보인 공개 프로젝트10개 이상을 요청했다. 조사 후 제안에 "진행해" 승인.
+별도 실물 시험을 여러 번 요구하지 않고 기존 파지 성능을 보존하는 구현을 진행했다.
+새 subagent/기기 연결/모터 구동/감도 변경/오류해제는 수행하지 않았다.
+
+조사: outputs/grasp_execution_survey_20261202/research.txt, evidence.json.
+VPG/MVP/VGN/GG-CNN/GIGA/HGGD/GRConvNet/GPD/REGNetV2/PointNetGPD/
+LearningShifting/Contact-GraspNet/GraspGen의13개. 공개 범위·라이선스·실로봇 근거와
+실행 코드 여부를 구별했다. VPG의 동일 프로그램 안에서 경유점을 연결하는 방식이
+가장 직접적인 참고이며, 다른 장비의 반경·오프셋을 그대로 가져오지 않는다.
+GG-CNN 공개 Kinova 실행은 force control을 쓰므로 순수position 근거로 간주하지 않는다.
+AnyGrasp 검출 성능과 공개 데모의 실행기 성능을 분리한다. 모션 데모/논문의 성공률을
+현재 장비의 MPPH나 충돌 안전성으로 전환하지 않는다.
+
+이번 변경:
+- transfer_plan.iter_transfer_route_candidates로 후보를 순차 생성한다.
+  prepare_transfer와prepare_pick에서 첫 통과 이후 대안 생성을 생략한다.
+  기존 transfer_route_candidates는 전체 목록이 필요한 도구/검사용으로 보존했다.
+  순서·중복제거·좌표·명령·검사·기각 후 다음 대안·preferred accepted/nominal 보존.
+  preferred가 통과해도 검색설정(높이/기울기/yaw 등)은 먼저 검증한다.
+- gripper.begin_pre_open은 최종 후보 및 정지 스캔 자세 확인 후 정상 position 명령을
+  먼저 보낸다. 기록/시각화와 겹치며 스레드·enable·initialize·재연결을 추가하지 않는다.
+  기존 pre_open에서 같은 목표폭인지, 이동/도착/정착/건강 상태를 확인해야 최종 접근한다.
+  선행 ACK는 첫 시도일 뿐이며 유실/무동작이면 기존 재시도·통신복구를 거친다.
+  소비되지 않은 명령은 접근 거절 직후 및 종료 정리 전에 취소한다.
+  소비 완료 후 cancel은 I/O가 없어 파지 힘 유지나 릴리즈를 건드리지 않는다.
+  예외/실패한 선행 폭 검증은 stop한다. 정상 경로의 추가 그리퍼 초기화 없음.
+- demo 자동 실행에만 선행 준비 적용. 수동/dry-run에서는 보내지 않는다.
+  접근 명령별 전송시각·반환값·실제 보낸 상한을 metadata.approach_execution에 저장.
+  width.early_lead_s는 선행 명령 이후 최종 폭 확인 시작까지이며 실측 모션 시작/정지
+  시간이 아니다. sent_after_s는 접근 함수 시작 대비 호스트 전송 시각이다.
+- configs/p3_execution_schedule.yaml은 p3_faster_transfer 상속 +
+  gripper.pre_open_during_reporting=true만 추가. launcher 기본값을 이 파일로 변경.
+  삽입50mm/NMS/보정/파지점/경유점/반경/모든 속도·가속도 상한은 이번에 그대로다.
+  변경 전의 미커밋 소스/설정은 before/에 복사했고 기존 작업을 삭제하지 않았다.
+
+검증과 한계:
+- 변경 관련 검사 첫 묶음173통과/1실패(카메라 오류 주입 시점이 선정 이전인 테스트 오류).
+  오류 주입을 폭 명령 뒤로 고친2건 통과. 접근 거절 취소까지 추가한 최종9건 통과.
+  마지막9건은 새3개 loop 분기와 기존 개방/파지/폭 검증6개를 포함한다.
+  큰 전체 suite/빌드 반복은 하지 않았다. 모든 장치는 fake; 실로봇 판정 아님.
+- 저장 목표5개(150929 두개,151026 두개,151106 한개)의 각99개 후보 전체 순서·명령이
+  변경 전후 동일. 기록된 accepted 명령과 설정으로 재구성한 nominal 상한도 보존.
+  실측 스캔 방향 미기록으로 두 버전 모두 동일 가상 하향 방향diag(1,-1,-1)을 썼다.
+  따라서 실제 native 경로 선택의 완전 재현/실물 검증은 아니다.
+  CPU 후보생성만5회 중앙값: 전체생성48.9~51.8ms → 첫후보0.64~0.71ms,
+  preferred 반환0.47~0.50ms. IK/native/추론/사이클 시간을 포함하지 않으며
+  전체 택타임·MPPH 향상을 뜻하지 않는다. 폭 선행의 시간 효과도 아직 실측없음.
+- 설정 차이는 새 flag와_config_path 두 항목뿐. 기본/이전프로파일/보정 sha256불변.
+- C24 혼합 Cartesian→joint 연결 실패는 guide의 과거 기록이다. 이번 검색에서
+  독립적으로 원인을 재구성할 raw C24 실행 이벤트는 확보하지 못했다.
+  따라서 상방 정지(drop.transfer_blend_radius_mm=0)와 실제 자세 재검사는 유지한다.
+  반경만 다시 켜거나 실제 도달 전 joint 명령을 보내는 변경은 하지 않았다.
+  연속 전체 궤적을 만들려면 탈출 직선·자세/관절해 연속성·시간매개화까지 다뤄야 한다.
+- 초기후퇴 C31과 걸림은 별도 미해결. 감속만으로 사라지지 않았던 기존 사실 유지.
+  이번 구현으로 접촉/C31/모든 구간 끊김이 해결됐다고 주장하지 않는다.
+
+자료: outputs/p3_execution_schedule_20261202/{before/,before.json,compare_routes.py,
+route_comparison.json,pytest*.log,validation.json,applied_change.patch}.
+다음 실행 명령은 그대로이며 추가 단독 확인을 먼저 요구하지 않는다:
+  /home/user/miniconda3/envs/foundgrasp/bin/python scripts/run_integrated_trial.py
+실행 시 볼 항목은 pre-grasp 끊김/파지점 대기/초기후퇴 걸림. 기록으로 명령 전송
+간격과 폭 선행 시간을 함께 확인한다. 상방 정지는 이번 구현에도 남아 있다.
+
+
+25. 실행 YAML 단일화 — 2026-12-02
+사용자 명시 지시: "yaml파일이 쓸데없이 많아지고 있는데.. base.yaml 하나로 통일해".
+configs/base.yaml에 직전 p3_execution_schedule.yaml 상속의 최종 값을 그대로 펼쳤다.
+설정 파일 경로(_config_path) 외의 전체 값이 변경 전 통합 설정과 정확히 같음을 비교했다.
+configs 최상위의 default/benchmark/scale_pilot/P3/trim/rigid 총13개 YAML을 제거했고,
+원본과 수정 전 소스는 outputs/base_config_merge_20261202_164259/before.tar.gz에 보관했다.
+기존 미커밋 작업을 git reset/clean으로 삭제하지 않았다. 보정·외부 모델 YAML은 별도 데이터로 유지.
+DEFAULT_CONFIG, run.py/console/통합 실행 및 진단 도구는 모두 base.yaml을 사용한다.
+일시 변경은 --set, 검출기 변경은 --grasp-detector. 사용자 제공/과거 저장 설정을 읽는
+loader 상속 기능은 호환용으로 남기지만 저장소의 실행 설정에 상속 체인은 없다.
+각 진입점의 기본 설정이 달랐던 이전 상태와 달리 이제 모두 현재 통합값을 사용한다.
+run.py는 기존처럼 _console의 최대10회 한도를 적용하지 않는다. 한도 있는 통합 시험은
+scripts/run_integrated_trial.py를 계속 사용한다. 이번에 모션 로직이나 기기 설정은 실행하지 않음.
+실행값/삽입50mm/NMS/보정/민감도/경유점/속도 상한·저울 조건을 새로 바꾸지 않았다.
+과거 프로파일 간 차이만 검사하던 테스트는 정리하고 동작 검사는 명시적 override로 유지.
+README/guide/콘솔 문서의 사용법을 base.yaml 기준으로 갱신했다. 상세 정리 기록은 위 폴더.
+검증: 병합 전후 전체 실행값 동일, 보정 sha256 동일, 현행 코드/문서의 구 프로파일 참조0.
+설정·높이해석·후퇴·공통인식 관련 기존 검사50건5.32초 통과. 큰suite/빌드/실물 재시험 없음.
+launcher 안내값도 base.yaml에서 읽도록 수정해 향후 파일 변경 시 숫자가 어긋나지 않게 했다.
+
+
+26. 접근·상승 C31을 실행 정책 문제로 재검토 — 2026-12-02
+사용자 오류: Studio15:48:17, Joint6, theoretical0.143/actual7.854N·m,
+감도3, TCP1.941kg/COM[6.8,1.09,47.9]mm. PC로그시각과 불일치하여 특정회차와 동일시 금지.
+사용자 답변: 내려갈 때도 올라갈 때도 문제가 있으며 관절 번호보다 충돌/실행 가능한 해/
+물체 하중 등 전반적인 실행 문제가 핵심. 추가 실물 재현 요청하지 않았음.
+최근PC기록: 16:41:52시작 실행8회차 복귀대기 C31; 16:43:39시작2회차 상승대기 C31;
+16:46:42시작4회차는 닫힘0회 접근중단(해당 로그에는 C31코드/관절상세 없음).
+현재 마지막 접근 명목900mm/s·1800mm/s², 첫후퇴150·300. 후퇴 감속만으로 문제해결 안 됨.
+코드상TCP하중설정은 연결시 선택설정만 있고 pick/release 물체하중 갱신은 없음.
+최근4실행의 저울양성22회 증가량36.9~603.8g; 이는 사후도착량으로 파지시질량/COM가 아님.
+해당22회 모두 점군finger overlap기록도 있어 report→reject를 일괄 적용하면 성공사례도 제외.
+경로IK/native 기각은 이미 다른경로/후보 탐색. C31을 IK실패와 같은 처리로 합치지 않는다.
+CLI controller=None일 때 on_motion상세가 저장되지 않아 중단단계명만으로 충돌순간 명령/
+관절을 확정할 수 없음. 이 점을 사용자에게 추가관찰을 계속 요구하는 근거로 삼지 말 것.
+이번에는 모션/설정/감도/페이로드를 수정하지 않았고 로봇 연결/테스트를 하지 않았다.
+근거 및 한계: outputs/c31_execution_review_20261202/findings.json.
+
+
+27. 최종 접근 상한만 낮추는 비교 적용 — 2026-12-02
+사용자가26절 이후 제안에 '진행해'라고 승인. 마지막 접근의 충격 감소를 먼저 적용했다.
+configs/base.yaml의 robot.approach_speed_mm_s 900→300mm/s,
+robot.approach_acc_mm_s2 1800→900mm/s²만 변경했다. 최적값/무충돌 보장값이 아니라
+접근 구간의 동적 부담을 낮추는 비교값이며 실제 C31 감소는 아직 확인하지 않았다.
+홈→pre 명목1000/2160, 첫후퇴150/300, 뒤상승1000/1800, 조인트 이송180/420 유지.
+기존100mm 접근 구간·파지목표·삽입50mm·NMS·보정·반경·정지조건도 그대로다.
+새 경유점/정지/YAML 프로파일을 추가하지 않았다. 감도/페이로드/제어기 설정 변경 없음.
+approach_commands가 최종 명령에 두 값을 명시함을 코드로 확인했다. 연결된 접근 단계의
+native retiming은 홈→pre 명령에도 적용되므로 실제 수락 상한/시간까지 같다고 보장하지 않는다.
+상승의 걸림과 잡힌 물체 하중은 이 변경으로 해결됐다고 판단하지 않으며 후퇴를 더 감속하지 않았다.
+launcher는 이제 홈→pre와 최종 접근의 속도·가속도 상한을 설정에서 읽어 함께 출력한다.
+guide 및 기존 명령 생성 검사의 기대값을 갱신했다.
+
+검증: 로드한 전체 설정을 전후 비교하여 정확히 위2키만 다름을 확인했다.
+기존 test_fast_profile_compiles_into_approach_and_retreat_commands 한 건0.27초 통과.
+launcher는 AST 구문 확인만 했고 실행하지 않았다. 전체suite/빌드/재추론/장비연결 없음.
+이 검사는 설정 전달 확인이며 실로봇 궤적·접촉·파지 성능·MPPH 검증이 아니다.
+자료 outputs/final_approach_limits_20261202/{before.tar.gz,before.json,validation.json,
+applied_change.patch}. 수정 직전 미커밋 파일을 보존했고 일괄 초기화하지 않았다.
+기존 실행 중인 프로세스에는 소급 적용되지 않으며 다음 새 실행이 base.yaml을 읽는다:
+  /home/user/miniconda3/envs/foundgrasp/bin/python scripts/run_integrated_trial.py
+사용자에게 별도 보정/치수/기존 단독 시험을 반복 요청하지 않는다.
+
+
+28. 연속 Cartesian 이송과 CLI 오류 기록 묶음 구현 — 2026-12-02
+사용자는 반복 파라미터 조정/실물 시험 요구에 불만을 표했고, 기존 파지를 보존한 실행 구조
+개선과 오류 기록 보완을 묶어 진행하는 안에 '그래'라고 승인했다. 이번 작업은 그 구현이다.
+기기 연결/초기화/동작/오류 해제는 하지 않았다. 새 YAML 없이 base.yaml 하나를 유지한다.
+
+동작 변경:
+- drop.cartesian_transfer_blend_radius_mm=10 추가. 다른 설정값은 직전과 동일.
+  각 높이/자세 경로에서 기존 grasp→pre→upper 뒤에 동일 릴리즈 TCP를 잇는 Cartesian
+  대안을 먼저 검사한다. 기각 시 같은 높이의 기존 상방 정지→joint 경로를 검사한다.
+  모든 대안 기각이면 기존 재선정 처리. 통신 실패/실제 제어기 오류는 대안 선택 사유가 아님.
+  움직이기 시작한 뒤에는 경로 전환·오류 해제·자동 재시도하지 않는다.
+- drop_target은 현재 관절 릴리즈의 native FK 결과를 경로 목표로 제공한다. 기존+100mm
+  높이 해석과 FK/IK 검증을 유지. offset0에서도 새 Cartesian 옵션이면 FK로 TCP를 확보한다.
+  저장된 실행 결과의 FK를 새 실행에 임의 고정하지 않았다. 기본 런처에서는 시작 시 계산한다.
+- 초기 후퇴 명령·pre/upper 목표·파지점·삽입·NMS·보정·감도·하중 설정은 그대로.
+  upper 반경은10mm 이하 및 수평 이송 최소 높이/인접 구간 길이로 제한한다.
+  목적지가 해당 최소 높이보다 낮으면 Cartesian 대안 생성을 생략한다.
+  회전 포함 이송 속도는 기존 reorientation_speed 기준/가속도 상한을 사용한다.
+- 릴리즈까지 IK 표본/J7/카메라 방향 및 native 전체 경로 검사를 적용한다.
+  채택 시 upper 정지/조인트 재검사 없이 같은 종류의 명령을 이어 보낸다.
+  실제 TCP 위치2mm·자세1° 이내, 정지·빈 큐·J7 조건 후 놓는다.
+  같은 릴리즈 TCP라도 redundant 관절해는 달라질 수 있다. 기존 관절 기준payload_check와 병용 금지.
+  설정0이면 기존 정지 경로만 생성. 혼합 Cartesian→joint 연결 반경0은 유지한다.
+
+기록 변경:
+- 접근 오류 원문을 abort 이유에 포함하고, 접근·닫힘 상세를 on_motion에 전달한다.
+  물리 오류가 관측된 접근/이송에서는 정지 명령 전 상세 조회. 그 외 실패는 정지를 먼저
+  요청한 뒤 진단하고 after_stop_request로 표시한다. 닫힘 오류는 로봇/그리퍼 정지 후 조회.
+  조회 실패가 원래 오류를 덮지 않으며, 정상 중 추가 진단 조회는 없다.
+- save_cycles=true이면 CLI/runner 모두 cycleNNN_attemptNN_motion.json을 저장한다.
+  이동 중 메모리에 모아 정상 반환/예외 종료 때 쓴다. 강제 프로세스 종료까지 보장하지 않음.
+  선택 경로/기각 사유/수락·전송 명령/접근·닫힘·이송 오류를 기록한다.
+  stage는 대기 목표/호스트 상태이며 실제 접촉 순간의 활성 명령을 특정한 값이 아니다.
+- 런처/사이클의 '이송 방식' 안내와 guide 갱신. 첫후퇴 걸림/C31 해결로 과장하지 않는다.
+
+확인:
+- 저장된 실제6목표(16:43:39 두개,16:46:42 네개)의 첫 경로를 수정 전 모듈과 비교.
+  초기 후퇴 명령/upper/기존 joint fallback 완전 동일, 새 릴리즈 TCP는 해당 기록의 nativeFK
+  Z343.5099487mm와 일치. 동일 가상 홈 방향 사용, 첫 경로는 파지 자세 유지라 홈 자세를
+  실행 목표로 쓰지 않음. 후보 재추론/IK/native 실기 검사/실제 곡선·속도 검증은 아님.
+- 변경 관련 첫 묶음200통과/4실패: metrics 미요청 시 진단중복을 발견, 내부기록 유지로 수정.
+  후속 핵심99건2.97초, 경로/전체픽122건1.13초, 마지막 오류·정지 순서27건0.71초 통과.
+  마지막 전송검사에서 잘못 지정한 test_preopen 노드로1회 수집 실패(실행0), 실제 노드로 수정.
+  tests/test_pick_plan.py에는 이전 지연 생성 변경 전 mock 이름2개가 남아 있어 이번에 갱신.
+  큰 전체suite/빌드/장비 시험 없음. 검사를 실제 파지/충돌/MPPH 개선 증거로 쓰지 않는다.
+- 원본 미커밋 파일 보존: outputs/cartesian_transfer_20261202/before.tar.gz,
+  before_test_pick_plan.py, before_config.json. 비교/검사 결과 validation.json, 최종 applied_change.patch.
+- SDK 연속 Cartesian 지원은 로컬1.18.4와 공식문서 확인:
+  https://github.com/xArm-Developer/xarm_ros/blob/master/ReadMe.md
+
+사용자 통합 실행 명령은 동일하다:
+  /home/user/miniconda3/envs/foundgrasp/bin/python scripts/run_integrated_trial.py
+'이송 방식: Cartesian 연결'이면 새 경로, '정지 후 조인트 이송'이면 대안 미채택이다.
+실제 궤적 연결/접촉 및 처리량은 미검증. 초기 걸림/잡힌 물체 하중 모델 문제는 미해결이며,
+순응 제어가 구현됐거나 보호 정지 없이 계속 움직일 수 있게 됐다는 뜻이 아니다.
+
+
+29. 저울 관찰 전용 운용 및 C24 관절 속도 검사 보완 — 2026-12-02
+사용자는 저울을 인식하지 못해도 진행하라는 기존 요구를 재확인했고, C24를 이유로
+기존 정지 이송으로 되돌리겠다는 응답을 거부했다. 되돌림은 적용하지 않았다.
+Cartesian 연결 반경10mm와 기존 목표/삽입50mm/NMS/보정/감도/하중은 그대로다.
+장비 연결·실물 이동·제어기 오류 해제·근사해 옵션 변경은 하지 않았다.
+
+실행 근거:
+- outputs/20261202_172401_082318_foundgrasp_scale/cycle001_attempt00_motion.json의
+  C24 정보 [2,306.6071645211157]이 사용자가 보낸 Studio Joint2 306.607°/s와 일치.
+  PC 기록명과 Studio 16:29:29는 다르므로 시계가 같다고 가정하지 않았다.
+- 정지 snapshot TCP [521.245361,-156.606171,149.177505,178.586533,16.037662,-2.003576].
+  pre Z133.990678→upper Z260, XY/자세 고정 상승 구간의 위치이며 최종 수평 이송 이전.
+  전송 상한: 첫후퇴120/192, 상승800/1152, 목적지Cartesian800/1152(mm계열).
+  nominal150/300,1000/1800에서 기존 native retiming 0.8 결과이며 검사 통과 후 실제C24.
+  오류의 speed는 제어기 C24 원본 값이지 별도 외부 실측 속도가 아니다.
+- 기존 IK 검사는 위치해/J7/카메라 방향만 확인하고 관절각 변화율을 쓰지 않았다.
+  특이점, controller redundant해 변화, 연결부 시간계획 중 어느 원인인지는 아직 미확정.
+  저장 로그에 당시 전체 경로의 관절 표본/시간궤적이 없어 이번 C24 재현 검증 불가.
+
+저울 변경:
+- base.yaml scale_pilot.required=false. 계량 없이도 시도/close ACK/결과 journal 유지.
+  미연결·ScaleError는 계량만 그 세션에서 비활성화한다. 다음 실행에서는 다시 연결한다.
+  baseline이 없으면 post 차이를 계산하지 않고 delivery_detected=null로 남긴다.
+  증가 미감지는 false, 불확정은 null이며 성공으로 바꾸지 않는다.
+- optional 운용은 confirm/overlap 옵션과 관계없이 별도 worker에서 측정한다.
+  닫힘/다음 시도/종료 시 미완료 측정은 skip_unfinished로 끝내며 전체10초를 기다리지 않는다.
+  실제 HID reader는50ms 단위로 취소/skip 확인. 짧은 무응답 polling 자체는 안정구간을
+  초기화하지 않고 실제 표본 timestamp 간격으로 판단한다. USB 영점 요청 진행 중의
+  전송 자체까지50ms에 중단한다고 보장하지는 않는다.
+- skip은 사용자 취소와 별도 예외. skip 다음 시도에는 새 계량 가능.
+  사용자 정지/카메라 오류/로봇 오류/비계량 프로그램 예외는 계속 전파한다.
+- runner/console의 계량 판정 보류 확인·계량 연속 실패 gate만 우회.
+  전체 시도 수/후보 없음 한도/close실행 불확정/로봇 오류는 그대로 유지.
+  health에서optional저울불량만 전체 장비 점검 실패로 만들지 않는다.
+  모의실행에도 동일 정책을 적용했다. required=true는 기존 필수계량 동작 유지.
+
+C24 보완(해결 확인 아님):
+- base.yaml robot.transfer_joint_speed_screen_deg_s=144 추가. 180°/s의80%를
+  표본 기반 계획 예산으로 사용한다. 실제 제어기 한계를 새로 조회한 값이 아니다.
+- 기존 route_path_error의 IK cache에서 경로 순서대로 |dq|/이동거리×TCP속도를 산정.
+  연결되는 인접 Cartesian 구간에는 관절별 추정 속도 합 예산을 적용한다.
+  필요한 구간 속도/가속도만 비율/비율²로 낮추며 목표/반경/명령 종류는 유지.
+  nominal의10%미만이 필요한 급격한 해 변화는 PlanRejected로 기존 대안 검토.
+  새 장비 조회/추가 waypoint 없음. 실제 관절 궤적/가속도/jerk/블렌딩곡선 보장은 아님.
+- 접근 전 전체 계획과 파지점 정지 후 재계획에 모두 적용한다. 재계획은 nominal에서
+  다시 계산해 중복 감속하지 않는다. 수정된 전체 명령은 native 검사 후 동일하게 전송.
+  첫후퇴의 새 제한은 이웃 구간에 의존하므로 이전 first-command 기각 cache를
+  새 rate검사 사용 시에는 재사용하지 않는다.
+- motion.json의 joint_rate_screen에 구간별 nominal peak,관절,비율,예산,예측속도 기록.
+  이 표본 근사는 native 내부 실제 관절해/연결 곡선과 일치한다고 단정하지 않는다.
+  실제 C24/C31 후 자동해제/계속이동은 구현하지 않았다.
+
+확인/보존:
+- 변경 관련 새13검사 중 fixture 이름1실수 수정 후 기존 scale/관련흐름 포함88건3.09초 통과.
+  이어 polling 안정성/health/전체픽 재계획/모의console 5건 중 import이름1실수 수정;
+  4건0.67초, 남은1건0.41초 통과. 전체suite/빌드/실기 시험 없음.
+  저울 없는 실제demo흐름을 모의장비로2사이클 끝까지 실행, motion abort 분리도 확인.
+  이 검사는 실로봇 C24해결·파지성공·매끄러움·MPPH 검증이 아니다.
+- 설정 전후 비교: required 및 transfer_joint_speed_screen 두 키만 추가됐음.
+- outputs/scale_optional_c24_20261202/before.tar.gz에 직전 미커밋 파일 보존,
+  applied_change.patch 및 validation.json으로 이번 변경을 구분. 기존 변경 일괄삭제 없음.
+- 공식 C24 문서: https://docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c24-error.html
+  원인은 계산 관절속도 과다 또는 특이점이며 감속·경로변경·근사해 옵션을 안내한다.
+  https://docs.ufactory.cc/user_manual/ufactoryStudio/9.motion_characteristics.html
+  Cartesian 속도와 관절속도의 비선형 관계, wait=false/radius>=0 연결 조건 확인.
+기존 런처/단일base.yaml 유지. 사용자에게 별도저울/기존단독실물 시험을 다시 요구하지 않는다.
+
+
+30. 실측 J7 여유 기각 및 Ctrl+C 카메라 오류 수정 — 2026-12-02
+사용자가 첫 사이클에서 바로 기각된 실행을 제공했다. 이번 기각은 C24/저울이 아니다.
+터미널: 후보18/39, 예측 J7 34.3~74.9°, 실측 J7 80.52°, 계획범위[-79,80]°로
+닫기 전에 기각; 개방 상태 복귀 중 Ctrl+C 후 카메라 KeyboardInterrupt로 중단.
+outputs/20261202_174007_441499_foundgrasp_scale/cycle001_attempt00_motion.json에서
+동일 접근 목표([421.986122,-249.507949,41.055511]mm)와 접근성공, 종료CameraError 확인.
+기각 정보는 복귀 예외 때문에 기존planning_failure 파일로 저장되지 않았다.
+
+수정:
+- demo의 실측 prepare_transfer 호출에 candidate_j7_limits를 넘기지 않는다.
+  접근 전 선정/전체픽 검사는 기존10°여유([-79,80]) 유지. 실제 도착 후에는
+  기존 hard범위[-89,90]에서 현재관절+복귀전체IK/속도/native 검사를 수행한다.
+  여유 소진만으로 복귀 경로 검사 이전에 기각하지 않는다. 실제한계 초과는 중단,
+  경로내한계 초과는 PlanRejected로 닫힘 없이 기존개방복귀/재선정 처리.
+  prepare_transfer API의 명시적 planning_j7_limits 기능 자체는 남아 있지만
+  기본 demo 실측 경로에서는 쓰지 않는다. 선정·실행 범위의 역할을 문서/주석에 반영.
+- camera _capture 진입 및 외부모델 stdlib launcher에서 SIGINT를 SIG_IGN 설정.
+  터미널 Ctrl+C가 주제어기와 자식에 동시에 전달돼 카메라 고장으로 보고되는 문제 수정.
+  SIGTERM/kill/parent-death SIGKILL/정상IPC 종료는 유지. 주제어기만 Ctrl+C 처리.
+- MotionCancelled 예외를 추가하고 _PlanningStopped가 이를 상속.
+  접근/닫힘/상승/재계획복귀의 사용자정지는 generic motion failure로 삼키지 않는다.
+  이미 전송된 접근/이송은 기존 stop_motion 뒤 취소를 전파한다.
+  기존 outer handler의 실제 정지·빈큐·오류 확인 후 user_stop 기록; 실제오류는 숨기지 않음.
+  Ctrl+C 안내의 '사이클완료 후 홈복귀' 약속을 실제 정지/종료 요청 안내로 수정.
+- PlanRejected 시점에 transfer_rejection을 on_motion 기록에 바로 넣고,
+  복귀 metrics를 finally에 보존하여 복귀중취소/오류가 선행기각사유를 지우지 않게 했다.
+
+검사:
+- 실측80.52/88.514는 hard범위 내 경로검사 후 닫힘·이송 흐름까지 진행(모의장비).
+  실측90.067 또는 복귀중IK91은 각각 중단/닫힘차단 유지. 실제 파지성공 검증 아님.
+- 실제camera subprocess에SIGINT 전달 후 새프레임 수신/정상종료 확인(가짜카메라).
+  외부worker exec 이후SIGINT 무시·정상stdin종료 확인(가짜worker).
+  복귀 명령전/첫전송후 취소 전파 및 mainloop user_stop/추가홈없음 확인.
+- 변경관련11건2.77초 통과. 전체suite/빌드/실물연결/오류해제 없음.
+  C24/C31 및 실제 관절해 불일치 자체를 해결했다고 주장하지 않는다.
+- outputs/j7_replan_sigint_20261202/before.tar.gz에 직전 미커밋 파일 보존,
+  applied_change.patch와 validation.json에 이번 변경·검증 기록.
+  base.yaml 값은 모두 동일(선정margin 주석만 수정). 삽입/NMS/캘리브레이션/속도/
+  연속이송/저울관찰전용 정책 유지. 사용자에게 기존실물시험을 재요청하지 않았다.
+
+
+31. 상승 속도 과도 감속 수정 — 2026-12-02
+사용자가 들어올리는 속도가 너무 느려졌다고 보고했다.
+outputs/20261202_174642_454189_foundgrasp_scale의 cycle001~005 motion.json 확인:
+- cycle001~004는 control outcome success, 복귀·상승·이송 6.535/4.271/4.610/4.029초.
+  물리적 파지 성공률/MPPH 검증 결과로 해석하지 않는다.
+- cycle001 상승 명령175.142mm/s, 가속도55.214mm/s². nominal1000/1800에
+  IK구간 제한, 인접 구간 합 예산 두 번, native0.8 감속이 누적됐다.
+  이웃 구간의 독립 최대값을 실제 동시 발생으로 취급하는 보수적 추가 제한이며,
+  제어기의 실제 연결부 관절 속도 모델에서 도출된 조건이 아니다.
+- cycle005는 C31 Joint6(theoretical -0.453016, actual7.84Nm).
+  fault TCP Z30.772659mm vs grasp25.248006mm, 초기 후퇴 위치에 가깝다.
+  화면 stage='이송'만으로 최종 수평 이송 구간이었다고 해석하지 않는다.
+  실제 접촉 원인/위치/관절해 불일치 및 C31 문제는 이번 수정으로 해결되지 않았다.
+
+수정:
+- limit_cartesian_joint_rates에서 인접 최대값 합으로 양쪽 구간을 재감속하는 loop 제거.
+  각 직선의 표본 관절속도144°/s 예산으로 필요한 구간만 한 번 제한한다.
+  기존 v*s, a*s² 정책, 극단적 증폭(<10% 필요) 경로 기각, 전체 native 재검사 유지.
+  연결부를 포함한 실제 관절 속도가144 이하라고 보장하지 않는다.
+- 첫 후퇴150/300, 상승1000/1800 설정과 경로/반경/삽입/NMS/보정은 그대로.
+  nominal 이하 새 명령은 실제 실행 시작 전에 전체 native 검사하고, 통과한 그대로 전송.
+  보호 설정/오류 처리/실행중 경로 전환 정책은 변경하지 않았다.
+- guide의 현재 기본 연결 구간 설명도 실제 Cartesian 연결 정책에 맞춤.
+
+확인:
+- 저장5개 기록의 구간 최대값으로 기존 합 예산의 감속 비율을 모두 재현했다.
+  native 비율이 기존0.8과 같다는 조건으로 cycle001 상승339.03/206.89,
+  cycle002 상승684.50/843.36(mm/s,mm/s²). 실제 새 native 결과/실제속도/시간 예측 아님.
+  원본 IK표본이 없으므로 컨트롤러 궤적 재생/실제 C24 검증이 아니다.
+- 관련6검사0.41초 통과: 한도 내 첫후퇴 유지, 상승 중복감속 제거, 극단증폭 기각,
+  native 추가감속 유무 모두 검사된 명령 그대로 실행, 접근전→실측 재계획 중복감속 없음.
+  전체suite/빌드/로봇연결/실물실행 없음. 기존 장비 시험을 다시 요청하지 않았다.
+- outputs/lift_speed_20261202/before.tar.gz에 직전 미커밋 파일 보존.
+  rate_comparison.json에 조건부 계산, applied_change.patch/validation.json에 변경·확인 기록.
+  단일base.yaml 내용 변경 없음. 변경은 다음 프로세스 실행부터 로드된다.
+
+
+32. 접촉이 많은 최종 접근의 국소 감속 — 2026-12-02
+사용자가 approach 직전/접촉 구간은 조금 더 천천히 움직이되 전체 처리량을
+과도하게 낮추지 말고 속도 이외 요인도 고려하라고 요청했다.
+현재 마지막 pre-grasp→grasp 100mm를 해당 구간으로 해석하여 다음만 변경:
+- configs/base.yaml robot.approach_speed_mm_s:300→200mm/s.
+- robot.approach_acc_mm_s2:900→600mm/s².
+- robot.pregrasp_blend_radius_mm:20→10mm. 연결 유지, 새 경유점/정지 없음.
+먼 이동1000/2160, 상승/후퇴, 삽입50mm, pre-grasp거리100mm, NMS/보정/감도/하중은 유지.
+전체 native 검사 후 수락된 명령 그대로 실행하는 흐름 유지. 실측 진입 속도 및
+코너 충돌 여유를 보장하는 변경이 아니며, 위 수치는 최적값으로 검증된 값이 아니다.
+폭 준비가 늦어 최종 명령이 늦게 들어가면 기존처럼 pre-grasp에서 멈출 수 있다.
+
+속도 이외 요인:
+- 실제 핑거 진단은 report 정책으로 기각/파지점후퇴에 쓰지 않음. 연결곡선은 미검사.
+  cycle001_execution_geometry의 finger_occupied_voxels=72, blended_entry_modeled=false.
+  관측 점군 겹침을 실제 접촉 위치/원인으로 단정하지 않는다.
+- 진입 경로/방향과 물체 간섭, 관절 자세, TCP하중 모델도 검토 대상.
+  F/T 없는 순응제어가 구현됐다는 의미가 아니다. 기존 삽입/선정정책 변경은 하지 않음.
+- 제조사 원문 확인: C31은 전류 예상치 대비 임계 초과이며 payload/속도/마찰/감도
+  설정을 원인으로 안내한다. 속도 하나로 모든 C31을 설명하지 않는다.
+  https://docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c31-error.html
+  연속운동/반경 공식설명:
+  https://docs.ufactory.cc/user_manual/ufactoryStudio/9.motion_characteristics.html
+
+확인/보존:
+- 기존 설정→명령 변환 검사1개0.24초 통과. 전체suite/빌드/장비 연결·동작 없음.
+- YAML 구조 비교로 위3키만 변경됐음을 확인. guide의 현재값 갱신.
+- outputs/approach_contact_20261202/before.tar.gz에 미커밋 직전파일 보존,
+  config_changes.json, validation.json, applied_change.patch로 이번 변경 기록.
+- 다음 프로세스 실행부터 적용. 접촉/C31 감소·택타임 영향은 실측 미확인.
+
+
+33. C31 원인 재조사 및 최신 C24 재발 확인 — 2026-12-02
+사용자 요청: C31 지속 원인과 해결방법을 생각하고 찾고 탐구할 것.
+이번에는 실행 코드/설정 변경 없이 기존 로봇 로그·현재 코드·제조사·논문을 대조했다.
+추가 실물시험/로봇연결/구동/오류해제/빌드/단위테스트 없음.
+
+자료: outputs/c31_investigation_20261202/
+- analyze_logs.py: 저장된 JSON만 읽는 오프라인 목록 생성(장비/SDK import 없음).
+- inventory.json: 당일 source=robot trial_result75개, runner 반복 이벤트를 input_prefix로
+  병합, motion/geometry 원본 결합, 원본sha256 포함. faults.json은 오류 사례 발췌.
+- report.txt: 확인사실/가설/원인별 우선순위/해결안/제조사 및 논문 출처 상세.
+- before_SESSION_HANDOFF.txt: 이번 절 추가 전 미커밋 인계문 보존.
+
+확인:
+- 명시적으로 저장된C31 6건 모두 닫힘요청1회/ACK true 이후. 사용자 관찰의 하강중문제
+  일부는 오류상세가 없어 제외. 하강C31 없다고 해석하지 않는다.6/75를 성능률로 쓰지 않음.
+- 초기후퇴720/576 실패 뒤120/192에서도C31. 15:10 중단후명목grasp 차이약0.16mm,
+  17:46 마지막사례100.83/135.55에서도C31, 중단후Z는grasp+5.525mm.
+  actual 접촉주체/발생순간은 미확정이나 초기걸림이 가장 강한 현장가설.
+- overlap: C31 6/6 양수(73~85); 저울도착양성37개 중36개도양수(0~111).
+  report→reject 일괄전환은 성공관측도 대부분 잃음. 단순겹침threshold해법 부적합.
+- 코드상pick/release payload갱신없음. 기본payload키 주석. 연결시선택설정의 실패반환도
+  호출자가검증하지 않음(현재default는 호출안함). 하중모델 실제기여도는 미확정.
+  저울양성증가36.854~603.845g는사후값, 실패시질량/COM나 다음파지하중이아님.
+
+중요한새사실:
+- outputs/20261202_180414_668649_foundgrasp_scale/cycle001_attempt00_motion.json은
+  C31 아닌C24 Joint2=350.686610°/s. preZ117.884→upper260, 중단후Z129.3547mm.
+  상승명령652.9/767.3, 직선표본J2추정66.5°/s(native0.8이전)와다름.
+  기존17:24의C24 Joint2=306.607도상승초기. 표본검사/native검사가재발을막지못함.
+  중복감속제거후C24재발을숨기지말것. 변경단독인과/특이점/해변화/코너원인확정은불가.
+  실제q(t)/속도보고이력없이점별IK를실행보증으로쓰지말것.
+
+제안(미구현):
+1. 기존파지보존, 접근의옆쓸림과닫힌손+물체의초기탈출을별도평가. 기존겹침일괄기각금지.
+2. 사용자새관찰시험대신 정상실행SDK보고의작은ringbuffer와닫힘전후/후퇴시점기록,
+   시작시payload/COM/감도/중력방향/jerk/readback. 추가정지없이원인분류근거를남긴다.
+3. 출처있는물체질량/COM가있을때만총하중갱신/릴리즈복원. 임의평균하중상향은금지.
+4. C24는연속관절해와시간계획문제로별도해결. 무작정감속/정지경로롤백을해결로제시않음.
+5. SDK내장admittance는6축F/T필수(로컬1.18.4 명시). 감도/반동은순응이아님.
+   센서리스observer는별도검증필요해현재우선해법아님. 제한변위수동순응은후속논의대안.
+
+핵심출처:
+https://docs.supportarticle.ufactory.cc/support_articles/developer/collision-detection-in-ufactory-robotic-arms-current-and-dynamic-model-based-feature.html
+https://docs.ufactory.cc/user_manual/ufactoryStudio/7.settings.html
+https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=920186
+https://docs.api.ufactory.cc/xarm_python_sdk_docs/7.-Force-Torque-Sensor.html
+
+
+34. C24 Joint2 350.687 추가 조사 및 기존 RRD 관절 이력 복원 — 2026-12-02
+사용자 Studio17:09:43 C24와 PC18:04 기록의Joint2 350.6866099524934가 일치.
+시계 동기화를 가정하지 않는다. 제어 코드/설정/장비 연결·구동 변경 없음.
+outputs/c24_investigation_20261202/report.txt, case_comparison.json에 근거/판단 기록.
+
+- 306.607/350.687 두 실행 모두 plan.commands와 submitted_commands 정확히 동일.
+  검사/실행 공통submit의단위/목표/속도/가속도/반경/mvtime 전달 문제는 찾지 못함.
+  only_check1→3→2도 SDK설명과일치. 내부실제관절궤적까지동일검사했다는증거는아님.
+- 이번상승 J2표본추정66.465×native0.8=53.172°/s vs C24원본350.687°/s.
+  점별IK는seed연속성없고 연결곡선/관절가속도/jerk/내부선행계획을모델링하지않음.
+- 이전 '관절이력없음' 정정: 기존RRD의10Hz SDK캐시관절각을 링크회전에서역산.
+  reconstruct_rrd_joints.py와2개복원JSON/summary에원본해시/제한/전체표본저장.
+  17:24 총69/후퇴상승23,18:04 총68/후퇴상승20표본.
+  양끝이후퇴marker후인구간 J2평균절댓값최대1.984/13.066°/s.
+  300°/s지속회전근거는없음; 순간/계획속도초과는배제못함.
+  실제report시각/캐시신선도미기록. 모델TCP를제어기실측TCP로해석하지말것.
+  당시manifest viz_rerun/robot_model해시는현재와모두일치,역산행렬잔차<7.3e-8.
+- 두중단snapshot이상승초기에가깝다고 위반계산점도그곳으로확정하지말것.
+  세명령이이미enqueue되어선행계획후속구간오류가능성을배제못함.
+- 공식근사해옵션은선형이동의위치/자세를조금변경하며정량허용편차인자미확인.
+  현재활성상태미조회. default문서도엇갈리므로켜져있다/꺼져있다추측금지.
+  FW2.8.2 xArm7 IK개선은있으나이C24수정명시는못찾음.업그레이드로해결단정금지.
+- 다음최소수정제안은기존IK표본/native검사별결과/보고이력/설정readback자동보존.
+  아직미구현. 이후실제시작관절부터연속해·연결부계획을다룰것.임의감속/감도/정지롤백금지.
+- 기존C31report의관절이력부재/상승초기표현을정정,직전report/handoff를새조사폴더보존.
+  추가실물시험/빌드/단위시험없음.오프라인복원스크립트만최소실행.해결완료주장없음.
+
+
+35. 사용자가 로봇을 끄고 취침하는 동안의 구현 — 2026-12-02
+사용자: "나 자러 갈거고, 로봇도 꺼놀거야. 해결 해놔".
+장비 연결/조회/구동/오류 해제 없이 코드와 저장 실행만 다뤘다. 기존 미커밋 변경 보존.
+자료: outputs/overnight_stability_20261202/ (before/, applied_change.patch,
+report.txt, config_changes.json, validation.json, runtime_escape_replay.json).
+
+구현:
+- base.yaml에 drop.escape_path: approach_axis 한 키만 추가. 다른 YAML 없음.
+  최저 높이·파지 자세 유지 경로에서 기존 grasp→pre 100mm 직선을 같은 이송 높이까지
+  연장하는 대안을 우선 검사. pre의 기하학적 방향 전환을 제거하되 저속 구간/빠른 상승의
+  명령 경계는 유지. pre·grasp·첫 후퇴 명목 상한·릴리즈 목표·높이·경유점 개수 유지.
+  upper XY 및 upper→release 선분은 달라진다. 실제 수락 속도는 native 재검사에 따름.
+  현재 작업 공간, 실측 후퇴 거리/방향/자세 허용차, 관측 간섭 비교, 전체IK/native검사 필요.
+  불가하면 기존 경로 탐색 계속. 접근 전 pick_plan과 실제 도착 후 transfer_plan 모두 적용.
+  실제 도착 후에는 실측 TCP에서 연장축을 재계산. 높은/회전 대안은 기존 형상 유지.
+- escape_geometry.py: 기존 점군·공간색인을 재사용해 pre→upper의 평행이동 상자 교차를
+  정확한 slab 계산으로 비교. 0~명령 개방폭의 닫힘 전체 위치를 덮는 핑거 영역 사용.
+  기존 수직 경로 대비 새로 겹친 관측점이 기존 min_points 이상이면 새 대안만 제외.
+  기존 grasp 충돌 report 정책/검출 후보/삽입50mm/NMS/캘리브레이션은 변경하지 않음.
+  잡힌 물체, 가려진 공간, 하우징/카메라/팔, 실제 연결 곡선 및 upper→release 외부 충돌은
+  이 검사 범위 밖이다. 관측 겹침 없음은 실물 무충돌의 증명이 아니다.
+- motion_evidence.py: 기존 SDK report callback을 이용한 4096보고/1024이벤트 ringbuffer.
+  q/TCP/state/error/queue, native 검사/실제 전송 구분, 단계/닫힘 시각, 설정 캐시 기록.
+  연결 때만 get_allow_approx_motion/get_report_tau_or_i 읽기 전용 조회 각1회 수행하도록 구현.
+  이번 작업에서는 로봇에 실제 조회하지 않음. 실행 중 추가 주기조회/대기/스레드/파일쓰기 없음.
+  SDK 캐시 속도/effort는 비동기 가능, host 수신시각 차분은 구간 평균. 순간속도/외력 아님.
+  성공 motion.json에는 보고 최대256개, 오류에는 ring내 전체. overwrite 수/한계 표시.
+  종료 last_controller_evidence.json은 실행 함수 진입 전 계획 오류도 보존. 진단 실패는
+  원래 명령 반환/오류를 가리지 않음. 강제 kill시 저장 보장은 없음.
+- gripper.grip(metrics=...): 이미 읽던 상태 최대256개와 닫힘 전후 위치/전류/시각을 저장.
+  추가 read/sleep/command 없음. 그리퍼 전류는 외력이 아니며 정착은 파지 성공 판정 아님.
+- joint_rate_screen.path_samples에 이미 조회한 전체 TCP/IK 표본과 실측 시작 구분 저장.
+  추가IK조회 없음. 기존 독립 IK가 제어기 연속 관절해를 보증하지 않는 한계는 그대로다.
+- demo에 위 기록을 통합. docs/guide도 갱신하고 오래된 접근300/900표기를 실제200/600으로 정정.
+
+오프라인 확인:
+- 같은 45저장사례(C31 6, C24 2, 저울 도착양성37)의 기존/새 pre→upper 관측 점군 비교.
+  초기 audit은 개방 핑거, 최종 runtime_escape_replay는 생산 함수의 닫힘 전체 폭 영역 사용.
+  생산 경로 생성44건 축연장,1건 기존경로. 관측 새간섭0, 첫 후퇴명목명령/릴리즈목표/높이 보존.
+  이 숫자는 실제 IK/native 통과율/안전률/GSR/MPPH가 아니다. 그 검사는 로봇 없이 하지 못함.
+  C24 두 사례의 새 upper XY는 [557.559,-154.639], [373.597,-37.209]mm, Z260 유지.
+- 관련 모의검사만 실행. 초기 통합19통과/10실패는 테스트용 close 함수가 새metrics 인자를
+  받지 못해서였고 mock 시그니처 수정 후 해당10개 및 인접4개 통과(2.67초).
+  실제 recorder→demo→성공/실패 JSON 저장 통합2개 통과(2.45초).
+  각 모듈의 짧은 검사 결과/정확한 변경 해시는 validation.json 및 하위 validation에 기록.
+  전체suite/빌드/실물시험 없음. 최종 독립 코드검토에서 계산·통합 결함은 발견하지 못함.
+
+결론/미확인:
+- 기존 파지는 보존하며 후퇴 뒤 코너 하나를 없애는 구현과 자동 진단 연결을 완료했다.
+  C24의 실제 내부IK/선행계획 원인은 확정되지 않았고 이번 경로가 재발을 막는지도 미확인.
+- 닫힘 직후 몇mm의 C31은 이번 변경에서 경로가 같음. 이 문제를 해결했다고 말하지 말것.
+  간섭/과구속/하중 모델 기여도를 아직 분리하지 못했다. 임의 삽입후퇴/감도해제/하중상향 금지.
+- 새로운 실물 관찰 시험을 사용자에게 요구하지 않았다. 다음 평소 실행부터 새 경로 대안과
+  자동기록 적용. 다음 분석은 새 저장자료를 사용하고 이미 제공한 치수/기존 시험을 재요청하지 말것.
+
+
+36. 좌우 박스 교체·높이의 기구학 분석 — 2026-12-03
+사용자는 박스배치가 팔자세를 개선할지 질문했고, 과거실패위치상관관계가 아니라 IK/도달지도
+등을 직접 풀어 판단하라고 정정했다. 현재pick오른쪽/place왼쪽을 서로바꿀예정이며,
+pick높이를올리는최적범위를정할학술적·논리적방법을요청했다. 장비접속·실행설정변경없음.
+자료: outputs/layout_ik_analysis_20261203/ (method.txt, nominal_fk_consistency.json,
+layout_context.json, continuous_layout_ik_report.txt 및재현스크립트/전체표본JSON).
+
+새J7오류:
+- outputs/20261203_100043_827549_foundgrasp_scale에서앱한계[-89,90]감시중단.
+  사후controller error=0,실측J7=-89.519deg. C24/C31과구분할것.
+- 화면-75.5~36.6deg는pick_plan의route_path_error복귀/상승/이송IK표본범위다.
+  home→pre접근은범위에없고,pre↔grasp직선이복귀표본으로포함돼도같은실행관절해보장없음.
+  첫설명에서동일전체경로의예측/실측처럼말한것을사용자에게정정했다. 이검사공백미수정.
+- 기록q7:home-28.69→pre근처-66.545→하강Z56.8에서-75.513→Z33.3에서-82.125
+  →정지Z25.4에서-89.519. 단순0.52도한계완화나C31감도조정해법으로취급금지.
+
+모델검토:
+- 명목MJCF FK와제조사표준DH는101개q에서기계정밀도수준으로일치.
+- 실측11쌍(동일callback5,nativeFK2,사후별도조회4)대비위치잔차1.88~2.99mm,
+  회전0.055~0.111deg. 전체공간오차상한이나실제IK분기정합검증은아님.
+- 실제1305개체기구학보정export는로컬에없음. 카메라보정과별개이고실제파라미터읽기는
+  재캘리브레이션과다름. 이번에는장비에서읽지않았음.
+- 기존MJCF구형범위대신J2[-117,116],J4[-6,225],J6[-97,180],J1/3/5±360,
+  기존J7[-89,90]을분석에적용. J7운영여유[-79,80]위반은별도표시.
+- MJCF질량/forcerange는현재SN공식모델과달라실제토크한계/C31여유로쓰지않음.
+
+예비IK계산:
+- 10대표파지(최근J7/C24사례포함하되원인통계아님),현재/좌우교체2배치,높이0/50/100/150mm,
+  scan시작팔자세3개:240개경로. 같은scanTCP에서중복자유도방향으로시드를바꿔비교.
+- 위치20mm/회전5도이하표본,앞관절해를다음시드로사용. 해실패/관절증분10도초과면
+  최대4회반분해재계산. 단순독립IK열결과보다연속성확인강화하되연속구간증명은아님.
+- 첫거친계산35.65초후큰관절변화에대한적응세분화1회143.67초. 빌드/전체tests없음.
+- 명목scan→pre→grasp→pre→수직upper→release까지. 현재axis연장코드재현이아니라
+  높이/배치효과를분리한동일수직상승기준비교. release→scan복귀는아직미평가.
+- 세시드중하나라도끝까지계산한파지수/10:현재9/9/8/8,좌우교체8/8/7/6(높이순).
+  이는충돌/속도/운영여유통과율이나실물성공률아님. 수치실패는해가없다는증명도아님.
+- 최신J7실패파지는현재높이/기존home해로하강추적실패,같은scanTCP의다른팔자세에서는
+  전체계산가능(J7약[-34.38,27.52]). 명목좌우교체높이0에서3시드모두계산가능.
+  하지만다른대표파지가나빠져'좌우교체면전체문제해결'이나'높을수록좋다'고결론내릴수없음.
+- 박스중심정밀치수없어현재swap은ROI투영anchor[415.616,-183.054]와releaseXY
+  [440.359,258.237]mm교환이라는명시적가정. ROI footprint를박스외형으로쓰지않음.
+
+타당한다음평가방법:
+- 작업지향capability map:박스내XYZ와허용파지방향/yaw를함께표본화. 실제분포뿐아니라
+  균등격자/모서리/빈박스바닥/적재높이포함. 박스XY/높이와scan팔자세를함께최적화.
+- 점도달가능성→전체연속경로→자기/환경충돌·J7여유·정규화Jacobian/방향별속도증폭→
+  관절속도/가속도제약시간계획순서. 필수제약을가중합으로상쇄하지않고여유/시간Pareto비교.
+- 한점최고점보다배치오차·다중시드에도유지되는넓은허용범위선정. 아직최적XY/높이확정아님.
+- 모델상좋은관절해의존재와제어기실제해선택은별개. scan관절자세및실행IK분기연결을다뤄야함.
+- 실제박스를높이면plane_z,scan/ROI,workspace,탈출/이송여유를새물리기준으로함께맞춰야함.
+  기존Z0기준그대로두지말것. +100mm이상예비상승목표가releaseZ343.51보다높아져현재
+  Cartesian경로정책불가일수있으나이것을IK도달불가와혼동하지않음.
+- 근거:Vahrenkamp2012 Manipulability Analysis,2013 Reachability Inversion,
+  Pham2018 TOPPRA와제조사개체기구학설명. 링크/가정은method.txt참조.
+
+
+37. 사용자 박스 치수·이동 허용범위 추가 — 2026-12-03
+사용자는 간단하고 명확한 설명을 원하며 새로 다음 정보를 제공했다. 다시 묻지 말 것.
+- place: 현재450×350×70mm. 크기는 바뀔 수 있고, 배치를 정하면 놓는 목표는 고정.
+- pick: 중앙 평면150×150mm, 그 경계에서 수평200mm/수직100mm 경사 상승,
+  전체 외형550×550×200mm. 중앙이 좁아 재설계할지 고민 중이며 재제작 결정은 아님.
+- 좌우 교환 후 각 박스 수평 이동 약10cm, 높이 약20cm까지 가능. 분석에는 각XY±100mm,
+  pick 높이 증가0..200mm로 해석. 로봇과 박스의 충돌을 허용한 것이 아니다.
+- 전체 외형높이200과 내부경사 상승100은 다른 값. 중앙바닥 baseZ≈0이라는 기존 정보를
+  임의 +100으로 보정하지 않는다. 바깥 하단/중앙바닥/상단의 정확한 절대datum은 미확정.
+
+자료: outputs/layout_ik_analysis_20261203/user_layout_constraints.json,
+bin_geometry_assessment.txt, screen_user_layout.py 및 user_layout_endpoint_*.json/log.
+최근 outputs/20261203_100043_827549_foundgrasp_scale/cycle001_grasps.jpg를 직접 확인.
+경사판과 중앙에 물체가 모여 있지만 사진만으로 C31 접촉원인/힘을 확정하지 않는다.
+
+기하 판단:
+- 단면 경사26.565deg. 실행 최대개방100mm에서 실물핑거 바깥폭114mm.
+  중심·수직·축정렬 투영일 때 중앙150mm와 차이36mm, 한쪽18mm에 불과.
+  실제 손끝높이·회전·기울기·물체는 별도이므로 실제 충돌여유18mm라는 뜻은 아니다.
+- 중앙250/300mm 대안은 비교 입력만 기록. 외형550/경사높이100 유지시 단면경사
+  33.69/38.66deg가 된다. 최적치/재제작 지시/중심으로 미끄러짐 보장이 아니다.
+- 새 치수는 이전 layout_context.json/method.txt의 외형치수 미확정 설명을 보충한다.
+  기존 결과의 입력/해시 추적을 위해 그 파일들을 소급 변경하지 않았다.
+- 새로운 분석도 명목 ROI/release 기준점과 yaw0 가정. 이것을 실측 박스중심으로 바꾸지 않는다.
+  place 고정목표는 유지하되 외형은 충돌 장애물로 고려해야 한다.
+
+새 오프라인 선별:
+- 좌우 교환 가정에서XY각[-100,0,100]mm×높이[0,50,100,150,200]mm=45배치.
+- 중앙5곳/경사8곳, 표면 위 TCP높이30/100mm, 수직yaw0/90deg=배치당52자세.
+  예시 작업표본이며 실제 파지/삽입값을 변경하지 않음. 기울어진 실제 파지/전체 림은 미포함.
+- 기존 J7운영여유와 추가적인5deg 전관절 여유표를 분석용으로만 기록.
+  5deg는 비교용 임시 기준이며 실행 한계나 입증된 안전여유가 아니다.
+- 점별IK 선별뿐이다. 접근/이송/복귀 연속성·동역학·자기/박스/정반/카메라/물체 충돌 미평가.
+  수치실패는 불가능 증명이 아니고 통과는 실행 가능성/실물 성공률이 아니다.
+- 로봇 접속/구동/캘리브레이션/실행 설정변경 없음. base.yaml SHA256 기존
+  e4e4c7917292883e5e4237e111f123d2236e75344d4f06800a47255f262c6acb 유지.
+  전체빌드/테스트 없이 새 오프라인 계산과 입력 산술 검산만 수행.
+
+선별 완료 결과(user_layout_assessment.txt):
+- 45배치×52자세=2340점별평가,274.12초. 입력/스크립트 해시 일치 확인.
+- 명목교환중심의 높이0/50/100/150/200mm에서 중앙20/20은 모두 계산됨.
+  경사쪽 수치해는28/26/24/20/18개(32개 중). 이것을 실제 성공률로 쓰지 않는다.
+- XY각-100mm 예시는 중앙20/20 유지, 경사32/32/32/30/28개. 로봇과 가까워지는
+  수평이동이 이 수직 표본의 도달에는 유리했지만, 팔/박스 충돌이 미검사여서 배치 추천 아님.
+- 높이를 올린다고 일괄 개선되지 않았다. 전체 이동 및 충돌 검사 전 사용자 이동/시험 지시 없음.
+
+
+38. 좌우교체 배치와 전체 경로 계산 완료 — 2026-12-03
+사용자가 반복 설명 대신 계산 완료를 요구함. 이번에는 구체 후보·도면·파지별 결과를 작성.
+핵심 자료: outputs/layout_ik_analysis_20261203/layout_proposal.txt 및 layout_proposal.json,
+layout_proposal.png/pdf, corrected_comparison_summary.json/results.json.
+권장 읽기 순서는 proposal.txt→proposal.json. 이전 탐색 결과와 최종 결과를 섞지 말 것.
+
+1순위 오프라인 후보(실행 적용 안 됨):
+- pick 중심 baseXY [390.359,+258.237]mm, 기존 중앙바닥보다 +50mm.
+  기존 releaseXY를 교환 기준점으로 삼고 X−50mm. 기존 place 실제 중심의 실측값은 아님.
+- place 중심 [361.592,−242.840]mm, 기존 pick 중심의 깊이영상 추정값에서 Y−100mm.
+  450mm 변=X,350mm 변=Y, 높이 유지 가정. releaseTCP Z343.510 및 기존+100mm 요청 유지.
+- scan q(deg)=[−53.312,−32.471,51.502,94.674,27.283,113.730,5.064].
+  카메라-박스 상대 위치/방향과 ROI를 유지하면서 중복 관절자세를 변경한 명목 해.
+  이 q는 실행 명령이 아니며 제어기의 이후 IK 분기 일치를 보장하지 않음.
+- 최종6배치×3scan시드×10대표파지=180전체경로 비교. scan→pre→grasp→pre→upper→release
+  Cartesian 명목 연속IK, release→동일scan 및 초기home→scan은 동기관절보간.
+  기존 axis escape와 vertical fallback, 평행핑거180deg 대칭 대안 포함.
+- 이 후보는10개 중9개 전체IK/관절운영여유/팔몸체 검사 통과. 핑거까지는5/10.
+  명목J7[-74.126,52.754]deg. 실제앱한계까지 최소14.874deg,운영경계까지4.874deg.
+  박스 간격51.078mm,팔몸체-환경52.369mm,모델 자기충돌 최소29.75mm.
+- 같은XY·scan시드에서 높이0/25/50mm는 모두9/10 전체팔경로. 최악관절한계여유는
+  10.038/12.684/14.874deg. 높이50이 경로개수를 늘리는 것은 아님.
+  더 가까운 XY[365.359,233.237]은 박스간격26/몸체27mm로 감소하고 전체통과수 증가없음.
+  전역최적/완전한capability map/물리적성공률이라고 부르지 말 것.
+
+기준점 수정과 미해결 datum:
+- 이전 ROI anchor[415.616,−183.054]는 박스중심이 아님. 사용자 경사형상과 최근3개
+  green-depth 표면으로 중심추정 [361.592,−142.840]mm,yaw약−0.1~−0.55deg.
+  약67mm 차이. fit_hopper_reference.py/fitted_hopper_reference.json에 근거 기록.
+  반복프레임 중심 spread1.12/2.26mm는 절대 정확도/설치 오차상한이 아님.
+- 깊이영상 중앙바닥 약39.878mm vs 기존 사용자 baseZ≈0 차이 unresolved.
+  최종 명목충돌은 기존0가정(+raise)을 유지하고 별도로 표면+39.878 가정도 평가.
+  캘리브레이션·바닥·삽입50을 수정하지 않았다. 원인을 카메라보정 오류로 단정하지 말 것.
+- 표면만39.878mm 높인 가정은 동일경로에서 팔9/10 유지,핑거포함1/10으로 감소.
+  따라서 바닥 기준 차이를 무시하고 모델충돌 없음/실물안전을 확정할 수 없다.
+- pick장애물만XY각±10mm 네모서리로 변경한 민감도:팔9/10,최저몸체약42mm,
+  핑거포함5~6/10. 경로는고정;새설치후검출/IK를다시푼결과나모든오차보장이아님.
+
+남은 경로/접촉:
+- case3(20261202_172401)은 바깥쪽 기울어진 파지,평가한해/대안에서전체경로미완성.
+  선택된부분경로실패는pre_to_upper/unresolved_joint_step.해없음의증명아님.
+- case3,4,6,7,9는 이상화경사면-핑거겹침.그중4개는전체팔경로는완료.
+  박스/목표를같이이동해도상대접촉형상은유지됨.박스높이로C31해결했다고판단금지.
+  실제핑거/물체접촉,형상오차,datum차이는구분해야하며진단을곧바로실행기각정책으로넣지않음.
+- 실제제어기접근IK분기및관절속도연속성공백은이번배치계산으로수정되지않음.
+
+계산 구현과 검증 범위:
+- official xarm7_1305 collision OBJ+SRDF에서convex envelope,실물핑거치수,근사하우징/카메라.
+  python-fcl0.7.0.11은 outputs/.../vendor에--no-deps로격리;주conda환경변경없음.
+  convex거리쿼리의큐브거리불일치를발견하여containment는convex collision,
+  분리거리는BVH triangle distance로수정.알려진분리1.9m/포함사례2개확인.
+- 경로중닫힘형상100mm고정의과도한근사를각실제개방폭으로수정해저장q경로만다시평가.
+  scan/scan→pre/return/startup은최대120mm개방으로평가.최종은corrected_comparison*.
+  거리상한60mm는>=60,−0.001mm는충돌표식이지실제관통깊이가아님.
+- 공식링크외브래킷/케이블/저울/정반외곽/지지물/잡힌물체탈출형상미포함.
+  50mm반경물체는이송민감도전용이며통과필수조건에넣지않음.
+- nominalmodel+유한표본이며실제controller IK/blends/개체보정/동역학이아님.
+  시간지표는속도상한만사용한하한,가감속/센싱/그리퍼제외;MPPH예측으로사용금지.
+- base.yaml hash e4e4c7917292883e5e4237e111f123d2236e75344d4f06800a47255f262c6acb 유지.
+  로봇접속/구동/설정수정/캘리브레이션수정/새YAML/전체빌드·테스트없음.기존미커밋작업보존.
+  실제배치변경전실행home/drop/floor부터변경하지않음.향후한번에정합할설정항목은
+  proposal.json의configuration_review_only에검토값과조건으로만기록.
+
+
+39. 사용자가 실제 박스를 대략 새 위치에 배치함 — 2026-12-03
+- 사용자: "정확하지는 않지만, 얼추 새로운 위치에 다 배치해두었어".
+  추가 확인 답변: pick 높이는 이전보다 약60mm 올림. 제안의50mm와 다르므로 혼동 금지.
+- 실제 새 중심XY/yaw,바닥절대Z,scan/drop자세는 아직 기록 전. 제안 좌표를 실측으로 간주하지 않음.
+- 기존 align_scan_pose.py는 옛home로 자동이동하고ROI중심을사용하므로 새배치 초기등록에
+  그대로 실행시키지 않음. 기존 teach_drop은 최종놓기자세를 저장해도height_offset100이
+  남아 추가상승할 수 있어 이번 기록에서는 최종release와기존offset을 명시적으로 구분.
+- 새 scripts/record_bin_layout.py 작성. 사용자 실행 명령:
+  /home/user/miniconda3/envs/foundgrasp/bin/python scripts/record_bin_layout.py --pick-raise-mm 60
+  Studio 수동으로 새pick보는 자세→정지·위치모드→영상S→정지영상ROI드래그/Enter→
+  Studio에서 실제최종release자세→정지·위치모드→터미널Enter. 한 세션으로 기록.
+- 도구는 XArm7 생성/상태·TCP·q getter/영상 읽기만. connect_robot/go_home/enable_motion,
+  TCP설정·gripper동작·오류해제 없음. EquipmentLease,정지·빈큐·오류없음·기준프레임동일,
+  TCP뿐아니라관절정지0.1deg조건확인. RGB-D는ProcessCameraStream을사용.
+- outputs/bin_layout_<시각>/scan_frame.npz,scan_rgb.png,scan_pose.json,scan_roi.json,
+  release_pose.json,layout_record.json 기록. 취소시완료된자료보존. base.yaml자동저장없음.
+  review안 drop_height_offset_mm=0은 이미실제최종높이에서티칭했을때중복+100을방지하기위함.
+  현재실행offset100변경없고사용자가요청했던놓는높이를낮춘것도아님.
+- 약60mm는상대높이. 이전4cm datum차이가해소된것도,절대바닥Z60이확정된것도아님.
+  새영상/scanq/dropq 확보후 workspace,floor/transport,기존기구학/경로검토를묶어반영할것.
+- 검증: tests/test_record_bin_layout.py 3개통과(읽기전용freshframe,고정TCP라도관절움직임거부,
+  최종release에기존+100미중복). --help 실행확인. 전체빌드/테스트/실로봇접속없음.
+  base.yaml hash e4e4c7917292883e5e4237e111f123d2236e75344d4f06800a47255f262c6acb 유지.
+
+
+40. 새 배치 기록 검토 및 base.yaml 반영 — 2026-12-03
+사용자 "기록 완료". 완료된 기록은 outputs/bin_layout_20261203_113911_745894/.
+113727 폴더는session.json만있는미완료시도. 재기록을요청하지않고완료자료로진행.
+
+확인한 실측·사용자 지정값:
+- scanq=[14.426332,-20.496133,20.666645,67.807435,7.095395,87.068099,33.498493]deg.
+  rawTCP=[285.64035,246.969391,322.007629,3.140562,-.000155,.001852]mm/rad.
+- dropq=[-10.645556,-16.972328,-17.622921,68.904649,-5.139718,85.155337,-27.147944]deg.
+  실제최종놓기TCP=[335.414978,-206.624878,314.660431,3.140563,-.000156,.001851].
+  pose기록state=5,warning0,Worldoffset0,TCPoffset197. 이번에연결/상태변경하지않음.
+- ROI [116,45,1135,693],사용자확인pick상승60mm.
+- config원본SHA와hand_eye SHA(592b7a1ed7160d82c7bda5dd93bb5b3a40f7308572ca65522af1d397a52f1423)
+  가기록과일치. 녹색박스이미지를직접확인;물체가들어있는장면으로빈박스스캔아님.
+
+영상 추정(실측 물리좌표/재보정이 아님):
+- 알려진550/150/100mm경사형상맞춤:중심XY[389.056,281.899]mm,yaw−2.728deg,
+  관측바닥82.696mm.잔차median1.215/p903.831mm는내부맞춤품질일뿐절대오차보장아님.
+- ROI관측XYZ범위약X259..555,Y65..496,Z76..194mm.카메라위치[406.958,278.947,544.865]mm.
+- 바닥기준은기존사용자물리관계Z≈0에상승60mm만더해60mm로반영.카메라관측82.7로
+  임의보정하지않음.약22.7mm차이및기존datum불확실성미해결을config/guide/결과에기록.
+
+base.yaml에 실제 반영한9개값:
+  robot.home_joints_deg/scan_roi_px/drop.joints_deg=위기록;
+  drop.height_offset_mm=0(실제최종높이를이미티칭했으므로기존+100중복방지);
+  selection.workspace_y_m=[0,.60](새ROI/양의Y pick영역),workspace_z_m=[.05,.41](기존+60mm);
+  floor_limit.plane_z_m=.06;drop.min_transfer_height_m=.31;drop.via_height_m=.41.
+- 마지막두높이는기존250/350에60mm를더해상대여유유지.최저upper는대개320mm이며
+  고정release314.66도clearance310보다높아낮은Cartesian이송을항상막는것은아님.
+  후보별pre+50등추가높이하한이release보다높으면기존다른경로가검토됨.
+- 삽입50mm/use_grasp_depth/NMS/캘리브레이션/속도/감도/payload/한계/scale.required=false유지.
+- 변경전base_before_layout.txt,검토cfg review_config.json,실제diff base_layout_changes.diff,
+  반영근거 applied_layout_review.json을위기록폴더에보존.새YAML없음,미커밋작업보존.
+- 새base SHA256=2dcf62134337dc32cfed511246767fc69cc4b1d196ab1e90e9e0fb0f0ad100f1.
+
+필요한 확인만 수행:
+- 새저장RGBD에기존FoundGrasp/refiner/NMS/공통필터추론1회.50→43,기하조건18개.
+  score상위기하통과5개에연속명목IK/충돌표본검사:4개전체팔경로,핑거포함3개.
+  최상위(index0,score.57667)전체계산됨,J7[-24.181,33.498]deg.
+  index2핑거겹침,index3 pre_to_upper IK미수렴;나머지index5,7계산됨.
+  모형경로가제어기실제IK분기/속도/블렌드를보장하지않음.물리GSR/MPPH/C31/C24판정아님.
+  review_saved_scene.py / saved_scene_review.json/log / review_[raw_]grasps.npy에보존.
+- 실제기록dropq→scanq동기관절보간32표본,120mm개방,바닥60/관측82.7두가정에서
+  명목몸체환경최저40.3mm,자기간격29.75mm.실제이동시작위치/제어기경로검증아님.
+- 설정이검토JSON과동일함,추가삽입50/NMS/저울선택유지,calib해시동일함확인.
+- 놓기height0의FK전용처리및기존+100명시처리테스트2개통과(0.28초).
+  tests/test_drop_target.py fixture는+100사례를명시override하도록수정해실행설정과분리.
+  전체빌드/전체테스트/실로봇연결/구동은하지않음.
+- 사용자의다음실행은기존 scripts/run_integrated_trial.py(최대10회,실제홈/파지/이송포함).
+  직접run.py는_console종료한도가적용되지않으므로10회제한시험명령과혼동하지말것.
+
+41. 실행 명령을 run.py로 통일 — 2026-12-03
+- 사용자가 run_integrated_trial.py와 run.py의 차이 및 두 파일의 필요성을 질문.
+  확인 결과 파지/이송은 모두 demo.run이며, 전자만 RunnerController의 한도/이벤트 기록 적용.
+- 위40절의 실행명령 안내를 대체: 이제 python run.py가 base.yaml의 _console 한도
+  (현재 최대10회)를 적용한다. 별도 scripts/run_integrated_trial.py는 삭제.
+- efg.experiment_runner.run_experiment에 기존 실행/종료/JSONL 처리를 공통화.
+  콘솔의 python -m efg.experiment_runner --run-dir ... --backend ... 인터페이스 유지.
+  CLI의 --confirm/--auto/--set/--grasp-detector/--verbose 유지.
+  --dry-run은 inference모드로 검출·선정1회 후종료,로봇·그리퍼미사용.
+  --recover-c31은 기존 복구전용 처리 후종료하며 파지 실행기에 진입하지않음.
+- CLI 설정과 이벤트는 output.dir/runs/<시각>/config.json 및 runner_events.jsonl.
+  기존 demo 영상/모션기록폴더는 유지하며 run_output 이벤트로 연결.
+  시작예외는 JSONL과 터미널에 남기고 종료코드1 반환.
+- base.yaml은 마지막 설명주석만수정;파싱한설정전체가변경전과동일함확인.
+  파지/모션코드·50mm삽입·NMS·보정·속도·새배치·선택적저울정책 변경없음.
+  변경전파일은 /tmp/exp_foundgrasp_entrypoints_20261203_114957/에보존.
+- 필요한검사만: CLI옵션/실제공통한도/선택적저울/시작오류/복구분리5건,
+  기존가상장비의실제demo시도한도/추론전용2건,총7건2.27초통과. --help확인.
+  실로봇연결·구동·전체빌드없음. C31/C24해결의실물검증을뜻하지않음.
+
+42. 새 배치 첫 복귀 C24와 직선 원호 연결 제거 — 2026-12-03
+- 사용자 Studio C24 시각10:54:37,J1 399.647deg/s를 보고. PC 기록은
+  outputs/20261203_114819_603940_foundgrasp_scale/cycle006_attempt00_motion.json.
+  실제 저장 native_fault_info=[1,399.64652607416866]으로 동일 오류를 대응.
+  PC event 시각11:49:29와 Studio 시각은 다르며 시계 보정/재시험을 요구하지 않음.
+- 확인된 사실: lower_configured_axis_cartesian, graspZ75.7695→pre173.1825→upper320mm.
+  정지후조회TCP Z163.4410mm,pre까지거리10.0000666mm. 첫 연결 radius10mm.
+  두 선분 cos=1.0,시작→pre회전차0.0000417deg. 같은직선·같은자세인데원호요청.
+  첫복귀명령120mm/s,192mm/s²;다음상승329.235mm/s,195.113mm/s².
+  base 속도상한은이미1000mm/s. IK 표본과native검사에서감속된것임.
+  닫기전native검사는150mm/s에서C24기각→120로감속후전체통과했지만실행중재발.
+  approximate motion은접속시getter=[0,1]로이미켜짐;감도3/하중1.941은변경안함.
+- 가설: 정확히첫연결반경경계에정지하여원호/관절해연결문제가가장구체적의심지점.
+  펌웨어내부원인이나순간실제관절속도399deg/s를확정한것은아님. 상공목표에아직도달전이나
+  미래경로계획이앞선위치오류에영향줄수있어높이영향자체를배제하지않음.
+  200ms보고차분은순간속도아님. 명목6x7 Jacobian은문제구간최소특이값0.107~0.114m
+  (회전가중길이0.3m)로붕괴하지않음;제어기선택분기/구속해의특이점배제근거는아님.
+  현재FW2.7.1은SDK ref_angles지원이없음(2.7.103이상);독립IK를연속제어기해로오인금지.
+- 최소수정: _axis_escape_route의동일회전/같은방향직선에서첫native radius10→0.
+  native0은정지아닌원호없는연속연결(UFACTORY Motion Characteristics 문서).
+  기존config first_retreat_blend_radius_mm=0의명시정지명령-1은보존.
+  측정회전차가report반올림오차범위를넘으면원호유지;preferred0도재생성하도록기각.
+  motion에서정지구분radius<0,연결건강검사>=0;retiming도0을연속phase로처리.
+  TransferPlan.continuous도native>=0의미에맞춤. 장애시정지/자동해제금지유지.
+- base.yaml 전체값변경없음(파싱비교);50mm삽입/NMS/보정/새배치/속도/높이유지.
+  위오류저장경로를실제함수로재생하면첫radius외목표·속도·가속도동일함확인.
+- outputs/c24_20261203_114929/analysis.json에원본해시/수치/성공비교/가설/공식링크,
+  before/에수정직전파일,change.patch에차이를보존. docs/guide.md설명추가.
+- 최소검사: axis경로·preferred·명시정지·회전보정·0반경retiming,
+  가상장비0반경무대기/관절오류차단및기존phase검사17건0.47초통과.
+  로봇연결·구동·새물리시험없음. 물리C24/C31해결이나가속성공으로보고하지말것.
+  다음사용자실행명령은python run.py. 별도진단실행/추가재기록은요구하지않음.
+
+43. C24 재발 확인: 반경 가설 기각, 단일 상승과 불필요한 감속 수정 — 2026-12-03
+- 사용자11:08:01 J2 567.819deg/s는
+  outputs/20261203_120210_495715_foundgrasp_scale/cycle003_attempt00_motion.json의
+  native_fault_info=[2,567.8191432898991]과 일치. 직전2회는완료.
+  실제첫radius0,120mm/s·192mm/s²→721.605mm/s·937.284mm/s²전환.
+  정지TCP Z178.865,pre Z176.328보다직선방향2.697mm뒤. upper320도달전.
+  이전J1오류는pre10mm전. 42절반경변경만으로해결된다는가설은재발로기각.
+- 확인: 두오류는느린100mm후퇴→빠른상승명령경계부근. 동일직선·동일회전이며
+  native검사수락명령과실제전송명령동일. 근사해옵션이미ON/FW2.7.1.
+  새오류직전독립IK와실측차최대.809deg;명목6x7 Jacobian최소특이값.0983m,
+  조건수약10. 제어기전체내부경로/순간속도기록없음. 5Hz보고로567.8deg/s
+  실제속도나IK분기점프를확정불가. J2≈0만특이점/원인으로단정금지.
+- 가장구체적인가설은첫명령연결과제어기내부IK/시간궤적문제. 높이320자체가
+  잘못됐다는증거없으며,향후상공경로의영향까지배제한것은아님.
+  단일MoveJ대안은명목TCP가최대23.03mm벗어나므로채택안함.
+- efg.transfer_plan: 접근축의같은회전·같은직선후퇴/상승을한Cartesian명령으로합침.
+  pre는기하기준으로보존,실제상승목표는기존upper. 명령수3→2(상승+이송).
+  상승속도상한과기존두구간중낮은가속도상한(현재명목1000/300)사용.
+  첫100mm전체150mm/s제한은의도적으로제거;이전접촉속도를보존한다고하지말것.
+  명시첫정지(native-1),실측회전보정은별도명령유지. preferred는실측시작으로
+  재구성하고원래명령상한에서검사하여이전감속중복금지.
+- 추가로느려질수있는계산수정: 250mm/a300에서1000mm/s에도달불가한데,
+  기존속도검사가1000기준으로가속도까지비율제곱감속할수있었음.
+  limit_cartesian_joint_rates의첫단일상승에만정지출발v≤sqrt(2*a*L)를먼저적용.
+  원본명목상한/가속도보존후기존관절속도·native검사를수행. 다음구간에이식미적용.
+  기록에original/screened_speed_ceiling와rest_start_speed_bound추가.
+  접근끝정지와실행전실측정지확인은유지. 제어기실제궤적준수의보증이아님.
+- motion은2명령지원,연결부건강검사/오류정지유지. 상공정지후joint대안은상공도착확인과
+  실제관절기준미전송joint재검사를유지. demo는single_ascent와실제명령상한기록/출력.
+- outputs/c24_20261203_120254/에원본분석saved_run_forensics.json,
+  재생replay_single_ascent.py/single_ascent_replay.json,수정전before/,single_ascent.patch.
+  두실패의실제production후보재생: pre가동일직선위,upper/release/반경보존.
+  정지출발상한387.852/389.427mm/s. 기존IK표본만의별도계산은최대135.710/62.170deg/s,
+  144검사내로추가감속없음. 새표본12개씩의정확한저장IK가없어서실제production
+  속도검사/native검사를오프라인재현한것은아님. 보간IK를제어기결과로꾸미지않음.
+- 최소검사: 최초19건. 정지출발상한계산보완후axis/관절속도/2명령실행·오류중단/
+  상공정지joint검사24건0.54초통과. 전체빌드/전체테스트/로봇연결·구동없음.
+  설정hash9392d9bdea7613912465c71273d11e18b53293e4e5b588d86ae3358248254649변경없음.
+  삽입50/NMS/캘리브레이션/감도/payload/배치/높이/저울선택정책유지. 미커밋변경보존.
+- 실제C24/C31해결·속도/처리량개선미검증. 다음명령python run.py그대로.
+  실패시보호정지를해제하거나자동재시도하지않음. 임의속도/높이수정반복으로설명하지말것.
+  공식참고: docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c24-error.html,
+  docs.ufactory.cc/user_manual/ufactoryStudio/9.motion_characteristics.html.
+  FW2.8.2는xArm7IK개선명시하나이번C24해결명시는없고,업데이트하지않음.
+
+44. 최근 실행 검토: 정지 없음, 연결 명령 속도 적용 불일치 발견 — 2026-12-03
+- 사용자요청은최근기록확인/개선점찾기. 운영코드·설정수정/새테스트/로봇연결없음.
+  outputs/20261203_133705_073481_foundgrasp_scale 및 runs/20261203_133704_849687분석.
+- 총11사이클,이송동작10회완료/닫기전재계획1회,실제C24/C31기록0.
+  단일상승실제적용8회,기존정지후joint대안2회(cycle3/10). native사전C24기각24건은
+  실제발생오류와구분. 저울감지4/미감지1/미확정5로파지성공10회라고하면안됨.
+- 완료scan→release평균10.07초,홈복귀별도.81초. 상승·이송3.99/접근2.29/
+  닫힘+개방1.69/선정.98/실측상승계획.49/캡처+추론.57초.
+  첫scan→마지막release123.32초에서동작완료환산292회/h;물체MPPH아님.
+- 가장중요: cycle8 후속Cartesian이송명령81.862mm/s·12.062mm/s²인데
+  실제TCP의직선중간구간0.2초보고차분은연속여러구간309~310mm/s.
+  이송거리545.51mm라명령상한대로면이송만6.66초이상인데상승포함4.269초에완료.
+  cycle1도129.427명령에약310관측,cycle9는630.94명령에약312관측.
+  대부분첫상승명령속도와비슷. 단일상승이전12:02기록에서도존재하는문제.
+  따라서구간별명령속도/가속도가실행상한이라는기존전제를그대로쓰면안됨.
+  SDK는인자를각패킷에전송(명시값캐시누락/단위변환원인발견못함).
+  첫명령시간프로파일이연결전체에적용되는가설은8건중7건시간과약.1초내일치하지만,
+  공식문서에해당규칙명시없고예외도있음. firmware정책확정또는과거C24원인확정금지.
+  다음우선순위는연속경로의속도검사와실제명령적용일치확보. 임의증속보다먼저해결.
+- cycle5는199대안(속도증폭148/IK43/J7제한8)을기각. 상승계획6.084초,
+  열린그리퍼복귀3.859초등총14.99초(전체의약12%). 동일시작구간의공통실패를
+  먼저검출·재사용하여불필요한후속높이/자세탐색을줄이는것이다음개선후보.
+  각실패가같은첫구간때문이라고아직확정하지않음;임의탐색횟수절삭금지.
+- 저울잔여대기는평균사전8.4ms/사후4.7ms로속도병목아님. cycle2는51.029g
+  동일STABLE두번을받았으나보고간격.999970473초로1초기준을약30us못채운뒤skip.
+  cycle9/11은실제로무게값변화,cycle8은후측정변화가있어일괄정상판정금지.
+  비동기측정범위/시간경계처리개선후보이며저울을다시실행조건으로만들지말것.
+- 종료이벤트reason=max_attempts와fault=KeyboardInterrupt가함께있음.
+  로봇오류와별개이며순수정상종료/사용자정지중무엇인지로그만으로단정하지않음.
+- 분석산출물 outputs/latest_run_review_20261203_133705/motion_audit.json
+  (원본hash/정확한TCP표본),review_summary.json(구간평균/저울경계/개선우선순위).
+  공식연결조건참고 https://docs.api.ufactory.cc/xarm_python_sdk_docs/3.-continuous-linear-motion.html
+
+45. 연결 명령 상한 일치·조건부 이송 비교·계획 재사용·저울 경계 수정 — 2026-12-03
+- 44절개선안에사용자가진행승인. 로봇접속/구동없음. base.yaml해시
+  9392d9bdea7613912465c71273d11e18b53293e4e5b588d86ae3358248254649변경없음.
+  삽입50mm/NMS/캘리브레이션/감도/payload/배치/상승·릴리즈높이유지. 기존미커밋보존.
+- motion_command.common_cartesian_limits: 연결Cartesian명령마다최소속도·최소가속도로
+  공통화후native검사. 반환된동일명령만실행. 음수반경정지와joint명령은공통화경계이며
+  mm/s와deg/s를비교하지않음. 접근도적용. preflight_commands와prepared실행은
+  불일치명령을전송전에기각. 첫명령우선이라는firmware정책을확정한것은아님.
+  준비된접근속도출력도항상실제반환명령값을쓰도록수정(원래설정800표시혼동방지).
+- 공통화만하면저장cycle1/8의이송시간모델9.44/16.51초로커짐(기존관측3.88/4.28).
+  choose_transfer_phase: 뒤쪽Cartesian상한이첫상승상한을낮추는경우에만,
+  native수락연속경로와같은upper에서정지후기존drop관절목표로가는대안하나비교.
+  대안은원래명목상승상한에서IK표본/관절속도/native재검사. 연속기각시기존검색유지,
+  대안경로기각은연속유지,통신/실제오류/취소는전파. 두검사뒤실제시작상태재확인.
+  비교시간은공통v/a와Cartesian중심선길이·상방독립IK→drop최대관절변위의삼각/사다리꼴
+  모델+기존상공확인시간. jerk/제어기IK분기/통신·재검사지연미포함. 실측예측보증아님.
+  실제joint이송전상공도착·정지·실측관절native재검사유지. joint의외부장애물/운반물
+  swept-volume검사는없으며두경로의FK공간여유를검증했다고하면안됨.
+  scan에서정지대안선택했어도실측파지점에서같은상방연속대안을다시비교(고정회귀아님).
+  phase_choice에선택/비교/기각근거저장,표시J7표본도최종선택Cartesian경로로갱신.
+- JointRateRejected가첫명령속도증폭기각을명시한때만prepare_transfer한호출안에서
+  같은첫명령기각재사용. 시작TCP/q/한계/표본간격/명령기하·속도·가속도·반경구분.
+  캐시히트전에도취소/정지상태검사. 뒤구간실패·일반기각·통신오류는재사용안함.
+  planning_diagnostics에검사/재사용횟수,기각예외에도전체사유저장;터미널은첫6개로요약.
+  과거199기각중148속도기각전부가동일첫구간이라고확정하거나절감시간산정하지말것.
+- StabilityTracker의시간조건만최대1ms이면서window의0.1%이하허용. 무게/최소표본/
+  간격/단위/상태조건유지. 저울미연결·판정미확정은계속실행을막지않음.
+  저장재생:cycle2동일51.029g/.999970473초기준무게인정,cycle4사후안정약1.008초일찍.
+  표본부족/변동있는과거미확정5회를성공으로재분류하지않음.
+- outputs/connected_motion_fix_20261203/: before/,connected_motion.patch,verification.json,
+  phase_limit_replay.json(시간모델),replay_common_limits.py/common_limits_replay.json,
+  replay_scale_window.py/scale_window_replay.json. 원본기록보존.
+  실제공통화함수로저장10계획재생:목표/반경/종류유지·상한증가없음.
+  저장상한기준비교조건cycle1/6/8;새IK/native경로선택을재현한결과는아님.
+- 최종관련모션58건0.70초통과(연결상한·선택·캐시·축경로·속도검사·실행동일성·정지재검사),
+  별도저울변경사례10건0.08초통과. 전체테스트/빌드없음.
+  실제C24/C31해결·속도/처리량개선은미검증. 다음사용자명령python run.py그대로,
+  별도진단/재기록요구없음. 일반실행에서실제이송속도·선택경로·오류로그를비교할것.
+
+46. 접근 속도 회귀 확인·국소 분리와 Rerun 표시 기준 정리 — 2026-12-03
+- 사용자:검출선은실물파지와얼추맞지만2pad그림은더들어가보임,속도가크게줄었다.
+  14:52/14:57/14:59/15:01저장기록을13:37과비교. 운영설정동일,신규실행간소스동일.
+  평균접근2.266→3.057/4.032초. 먼접근명령800→160,보고TCP최고차분293~448→157~161.
+  14:57cycle3/4는회전97/111도에서4.72/5.18초,회전보고차분약29deg/s로저하.
+  45절공통화가접촉속도를먼이동/회전에도적용한것이확인된회귀. 계획시간은주원인아님.
+- approach_commands:이동과접촉v/a상한이다르면기존pre-grasp의native radius=-1로분리.
+  nominal이동1000/2160·접촉200/600유지,각정지구간을native검사후독립감속.
+  별도경유점/호스트도착대기없음. 폭확인후두번째명령전송,파지점정지확인유지.
+  동일v/a일때는기존설정반경허용. 최종160/384는과거첫구간기각의연결0.8감속결과로,
+  새분리후200/600까지수락될수있음. 실효접촉속도불변이라고설명하지말것.
+  이전보고에서도pre근방0.1~2.7mm에거의정지후최종100mm는약153~159mm/s였음.
+  그관측을모든접근의정지/속도보증으로일반화하지않음.
+- 14:52cycle1기존3명령상승은첫후퇴가제약이어서모두120/192로묶여6.99초소요.
+  기존phase_choice는첫명령이감속되는지만보아누락. len>2인기존Cartesian경로에서
+  공통상한이최종이송을낮추는경우에도같은상공정지→joint대안하나만검사·비교.
+  정상2명령단일상승의비교조건은그대로. 목표/상승높이/후퇴상한·오류전파유지.
+  trigger=legacy_ascent_limits_reduce_release추가. 전체를정지경로로강제하지않음.
+- Rerun원인구분:메쉬손끝TCPz=0,80mm핑거/197mm전체길이중복오류없음.
+  기존검출선은translation+max(depth,20mm),실행목표는추가삽입/바닥제한포함.
+  15:01과14:59에서선끝→명령TCP차28.30/31.58mm. 명목FK→제어기TCP차약2~3mm
+  (이기록의Z차는메쉬가오히려얕은방향). 이것만으로사용자의전체실물불일치원인확정불가.
+  raw하늘색선은검출선택표시유지,주황색80mm핑거외곽선을실행목표TCP에추가.
+  영상투영은원래스캔카메라변환사용. live메쉬는SDK캐시TCP보고를사용하고tooloffset
+  재가산안함. 팔링크는명목FK유지. SDK조회/로봇명령없음. 실제파지목표변경없음.
+- efg/motion_command.py,motion.py,transfer_plan.py,demo.py,gripper_visual.py,viz_rerun.py수정.
+  관련모션29건0.47초,시각화2건0.95초통과. 전체빌드/전체테스트/로봇접속없음.
+  base.yaml해시9392d9bdea7613912465c71273d11e18b53293e4e5b588d86ae3358248254649유지.
+  삽입/NMS/보정/감도/payload/배치/높이유지. 기존미커밋보존.
+- 최신실제오류:14:57cycle4 C31 J6이파지TCP Z73.073→73.0738mm에서발생,
+  상승명령제출직후이나의미있는상승은확인안됨. 최신실제C24는없음. 느려졌는데도C31이
+  남았으므로접촉문제해결주장금지. 이번수정의실제속도/매끄러움/정합은미확인.
+- 근거 outputs/visual_speed_fix_20261203/speed_review.json,visual_geometry_review.json,
+  before/,changes.patch,verification.json. sourcehash와측정범위포함.
+  공식명령규칙 https://docs.api.ufactory.cc/xarm_python_sdk_docs/3.-continuous-linear-motion.html
+  (wait=False는호스트비대기,negative radius는불연속). 다음실행python run.py동일.
+
+47. Rerun TOP1과 실행 후보 혼동 수정 — 2026-12-03
+- 사용자:TOP1표시와실제로잡으러가는대상이불일치. 원인은표시의강조기준.
+  log_candidates는검출점수1위를굵은선/최상단라벨로강조했으나select_grasp는기울기/
+  작업공간/IK/경로검사를통과한첫후보를선택함. 강제TOP1실행으로바꾸지않음.
+- 최신15:08cycle1~4는각2/7/1/6위선택. 미선택TOP1기울기55/27/65도는제한25도초과.
+  cycle2상위6개모두기울기초과,TOP1와선택위치약177mm차이.
+  15:01cycle1은3위선택(TOP1기울기50도). 분석5건모두실제전송최종접근TCP가
+  저장선정TCP와수치정밀도내동일. 잘못된인덱스실행증거없음.
+  TOP1선택인15:08cycle3도검출점과TCP는의도된삽입60.23mm(검출10.23+추가50)차이.
+- efg/viz_rerun.py:검출후보는모두가는선,TOP1entity/라벨/halo강조제거.
+  최종sel.T_tcp_grasp에만굵은주황색실행목표+3D/2D라벨. 2D선정목표를후보보다위에그림.
+  하늘색선택검출은보존. 선정전상태는실행목표선정중,선정후실제선택점수/범례표시.
+  후보선정·검출·NMS·삽입·보정·모션·base.yaml변경없음. 기존미커밋보존.
+- 기존시각화계약검사에다른장소의고점수후보를넣고낮은점수선택목표가강조되는지추가.
+  관련1건1.09초통과. 3D/2D목표/검출프레임/캐시TCP계약포함. 실물접속/운동없음.
+  outputs/top1_display_fix_20261203/evidence.json에5회선정/기각/실제전송비교,
+  before/,changes.patch,verification.json에수정전파일/변경/검사기록보존.
+  과거RRD를수정한것은아니며새실행에서적용됨.
+
+48. 검사 통과 목표만 표시하고 Rerun 영어화 — 2026-12-03
+- 사용자:검사통과한것만시각화해야하지않느냐,한글이깨지므로영어로변경요청.
+  Rerun의미검사후보·선택된raw검출선까지숨기고최종명령기하만보이도록수정.
+  log_candidates는후보수/검출시간통계와Checking N candidates상태만기록.
+  log_selected는sel.pick_plan이있는자동실행의전체경로검사통과목표만그림.
+  수동/dry-run처럼전체검사가없으면목표를그리지않고Preview: motion unchecked표시.
+  선정기는첫통과후보에서멈추므로화면을채우기위한추가IK/전체후보검사없음.
+- 주황색Execution target만3D/영상에표시. 별도Selected target탭도스캔점군과
+  실제목표를보도록수정(이전에는raw후보경로만포함). 재선정/Stopped전환시이전목표삭제.
+  후보없음은No candidates,중단/재선정은No active target. 실제로봇메쉬는기존캐시TCP유지.
+- Rerun라벨/상태/로그를영어로변경. efg/demo.py와efg/live_pointcloud.py의외부
+  log_text입력도영어화. 한국어원문예외/이유는터미널과기존실행기록에보존하고
+  Rerun에는영어사건/예외종류와터미널참고문구를사용. 터미널한국어UI는유지.
+- 최종시각화계약/중단지우기/오류표시관련3건1.16초통과. 별도모션검사/실물구동없음.
+  파지선정/삽입/NMS/보정/속도/로봇설정변경없음. 미커밋보존.
+  outputs/accepted_target_display_20261203/before/,changes.patch,verification.json보존.
+  이전RRD에는적용안되며다음실행부터반영. 영어화/검사통과표시는실물안전인증아님.
+
+49. 사용자 의도 정정: 필터 후보 최대50개+선정 TOP1, run.py --gui 통합 — 2026-12-03
+- 사용자:Execution target위치이상,원한것은collision등필터통과후보30~50개와TOP1강조.
+  48절의단일목표표시는요구오해. 사용자는간결한리팩터링후C31/C24와시간개선을원함.
+- 확인:gg_roi는현재설정에서score/폭/공유점군collision/ROI통과후보이며pool은실패위치제외.
+  select_grasp는첫실행가능후보에서멈춤. 이후후보전체가IK/경로통과한것은아님.
+  Execution target은추가삽입·바닥보정된TCP의80mm핑거외곽선이었고라벨은TCP뒤115mm.
+  기존검출기하와의의미차이는확인했으나카메라프레임중복변환오류는발견못함.
+- 최소수정:선정후pool[s.index:]를Rerun/저장JPG에동일전달,최대rerun.max_candidates(50).
+  이전에기각된앞순위제외,선택원검출그립이첫항목TOP1. 후보/강조모두같은카메라좌표의
+  gripper_segments_3d기하사용. RerunTOP1청록굵은선/라벨,나머지점수색얇은선.
+  별도Execution target/TCP외곽선/offset라벨제거,사용안하는finger_outline헬퍼제거.
+  미리보기도후보표시하되motion unchecked명시. 재선정/정지/새스캔시기존표시삭제.
+  시각화를위한추가IK/native검사없음. 점군필터와실물전체경로검사를혼동해보고금지.
+  JPG도선정후한번그려이전미선택TOP1중복강조제거. 원RGBD/grasps진단저장은유지.
+- run.py --gui로기존콘솔서버호출,기본http://127.0.0.1:8766/. 시작버튼전장비연결없음.
+  serve_console로서버수명주기공통화,기존run_console.py는짧은호환전달함수만유지.
+  중복--auto제거,GUI유지보수simulate/port/output-dir는호환유지하며일반help에서숨김.
+  dry-run/confirm/recover-c31/설정·모델선택은유지. README/guide/console문서동기화.
+- 실제저장15:20cycle1재생:필터후19개,선택원순위3 → 앞기각2개제외17개표시,TOP1점수.551.
+  outputs/ui_cli_refactor_20261203/filtered_candidates_preview.jpg와.rrd,visual_replay.json.
+  새하드웨어캡처/로봇접속없음. 저장프레임그림확인,30/50표시/동일프레임/선정일치검사통과.
+- 최소검사:시각화3건1.14초,GUI진입7건.26초. 메인루프선정후보전달검사는기존대역의
+  approach_commands문자열및single_ascent누락대역을현행필드와일치하도록수정후1건2.20초통과.
+  전체빌드/전체테스트없음. base.yaml해시9392d9bdea7613912465c71273d11e18b53293e4e5b588d86ae3358248254649유지.
+  파지선정/삽입50/NMS/보정/로봇설정/모션상한변경없음. 기존미커밋보존.
+- 최신기록정정:15:20/15:22완료5회의scan→release평균9.0884초,접근2.0086초,
+  상승·이송3.8024초. 이6개motion에서실제C31/C24없음(후보없음/사용자정지는별도).
+  마지막확인C31은14:57cycle4 J6,파지Z73.073→정지Z73.073776mm로의미있는상승전.
+  callback summary.error_codes가비어있어도실제오류있었으므로outcome/reason/fault_snapshot을
+  함께확인해야함. latest_motion_review.json에원본hash/정확한범위/시간보존.
+  다음모션분석은기존C31장면의접근·닫힘과인접성공동작비교. 현재접촉원인/재발해결확정불가.
+  구간상한/삽입/보정을이표시수정에섞지않음. before/,changes.patch,verification.json보존.
+
+50. 최신 GUI C31 정합·사용자 지정 감도1 적용 경로 추가 — 2026-12-03
+- 사용자:최근기록확인/남은문제해결,collision sensitivity1명시요청.
+  Studio14:46:59 J2(-26.413,+55.509)와GUI15:40:33실행cycle7native fault값이정확히일치.
+  시간문자열만으로과거오류로분류금지. 앞6회이송완료,평균scan→release8.853초,
+  접근2.015초/상승·이송3.827초. 실제C24없음,검사C24는감속/기각으로처리된것과구분.
+- cycle7은첫상승전송약29ms후C31,목표파지Z83.034/오류Z81.099mm로의미있는상승전.
+  닫기전Preparing transfer의J2캐시effort108.9~117.2,Closing초기118.2로성공회차와상이.
+  캐시비동기/단위미확정으로Nm또는접촉력으로사용금지. 파지점접촉/눌림가설지지이나
+  접촉위치/그립물체/하중기여분리미완료. 상승높이/전체속도/삽입변경근거로쓰지않음.
+- 감도3이남은이유:이전요청을앞선에이전트가적용하지않았음(23절). 설정키/설정호출없었음.
+  이제base.yaml robot.collision_sensitivity:1추가. 다른설정값동일;미커밋보존.
+  XArm7.configure_collision_sensitivity:1~5정수,정지/빈큐/오류없음확인,필요시한번전송,
+  ACK0확인후최대2초보고일치대기,실패시홈이동전중단. 이미1이면재전송없음.
+  설치SDK1.18.4 set_collision_sensitivity는wait무시하고set_state(0)호출하므로
+  공개core.set_collis_sens의동일설정패킷만사용. 활성화/오류해제/save_conf호출없음.
+  기존TCP의idle확인을공유메서드로추출해중복제거. connect_robot에서TCP후감도적용.
+  실제장비연결은수행안함. 다음실행시적용/보고확인됨. GUI서버재시작필요(설정메모리사본).
+- 실제오류인데summary.error_codes=[]였던관측누락수정. log_controller_fault에서실제조회
+  controller_fault이벤트기록;MotionEvidence summary는보고/실제조회오류합집합으로집계.
+  report_error_codes/query_error_codes출처분리. native_check의C24는실제오류에포함안함.
+- 최소검사:감도설정/ACK·stale·fault차단/공유TCPguard/호출순서19건.26초,
+  실제fault호출→report없는C31요약및계획C24구분1건.16초. 전체빌드/전체suite/실물없음.
+- 근거 outputs/c31_sensitivity_20261203/latest_run_review.json에원본hash/30motion검토,
+  before/,changes.patch,verification.json에국소수정/설정차이보존.
+  제조사 https://docs.ufactory.cc/user_manual/ufactoryStudio/7.settings.html 는3미만비권장.
+  https://docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c31-error.html
+  은하중/속도/마찰/감도를점검항목으로제시. 감도1은접촉해소나C24해결이아님.
+  요청값설정구현과실제C31해결은구분,효과미확정. 보호해제0/자동오류해제/무작정증속없음.
+
+51. 감도1 이후 15:50 실행 검토·GUI 기록 처리 경량화 — 2026-12-03
+- 사용자:최근 실행 확인하고 개선. GUI20261203_155029_2ad598d6 검토, 로봇 접속/구동 없음.
+  감도 요청1/이전3/보고1 확인, 모든 motion 시작·종료 cache1. 12사이클/19추론시도,
+  이송동작11회 완료, 실제C31/C24 없음. native검사 C24기각24회는 실제오류와 구분.
+  파지성공11회/문제완전해결 주장 금지. 저울 도착감지7회, 미확정4회.
+- 평균 터미널 scan→release10.13초(8.76~15.39), 접근2.011초,
+  연속상승·이송9회평균3.948초. cycle9 선정3.465초/cycle12 재추론합 선정4.660초.
+  cycle11은 4스캔 후보28개 전부 기존25도 기울기제한. 후보순위/제한 임의완화 안함.
+- 동일실패목표 반복IK 조회(반올림진단상93/91회중복)를 확인했으나 실패캐시 도입안함.
+  cycle12 attempt1 candidate7 sign+1 동일graspT에서 J7 81.43/87.33도 서로다른해 반환.
+  저장후보·바닥보정·경로생성 오프라인 재구성으로 route.start 정확동일 확인.
+  실패를 재사용하면 뒤의 가능한 해까지 제거할 가능성. code10후성공 전이는 기록부족으로
+  판별불가. 시도한 국소캐시 수정은 이번작업 전 백업과 정확히 같게 제거(다른미커밋유지).
+- 저울미확정:cycle5 사후1표본(기준과동일),cycle7 사전1179→1386→1542g변동,
+  cycle9 사후새표본0개,cycle12 parent_lost종료시사후0개. 동작비차단 생략정책 정상.
+  저울허용오차/타임아웃/성공판정 변경안함.
+- 종료는 GUI부모연결상실 parent_lost/fault=null. control정지요청뒤 snapshot.tmp가
+  stopping저장도중끊겨durable snapshot은running. 사용자종료/외부종료구분불가.
+  기존재시작시runner최종이벤트 복원가능. 종료/복원 동작 변경안함.
+- 실제수정:efg/experiment_console.py console_event가 과거반복trial이벤트만요약.
+  최신trials상세와원본runner_events.jsonl유지. 구snapshot은원본journal있는항목만요약.
+  export는journal에서원본전체이벤트복원,원본누락시audit에seq명시. docs안내동기화.
+  최신저장snapshot복사본8,770,871→844,432byte(90.4%감소),직렬화중앙값.2809→.0255초,
+  deepcopy.1097→.0128초(3회오프라인). 로봇동작시간/MPPH개선실측아님.
+- 관련검사3건2.64초통과(최신상세/원본보존/재접속요약/전체export/누락표시/시간계측).
+  추가빌드/전체suite/실물시험없음. base.yaml·모션파일변경없음. 감도1/삽입50/NMS/보정/
+  payload/속도/높이유지. 원실행기록변경없음.
+- outputs/latest_run_review_20261203_155029/: analysis.json(원본hash/시간/기각),
+  ik_branch_replay.json,console_event_benchmark.json,before/,changes.patch,verification.json.
+  적용은다음 python run.py --gui 서버시작부터. 별도실물재시험요구없음.
+
+52. 30×30cm 바닥 IK·연속경로 및 H2C 출력 분할 검토 — 2026-12-07
+- 사용자: 내부높이6cm는낮을수있음,핵심은평평한30×30cm가파지IK가능한지.
+  프린터 H2C로확인. 실물/운영설정변경없이오프라인계산만진행.
+- 현재중심XY389.056/281.899,yaw-2.728,현재저장home,TCP197 사용.
+  floorbaseZ60가정과저장depthfit82.696차이는미해결;내부깊이6cm와별개.
+  49점×2TCP높이(+20/+80)×4yaw수직392/392 수치해/J7선정여유발견.
+  +/-25deg기울기포함1094/1176. 일부180대칭. endpoint충돌/camera-up미검사.
+- 현재home→pre100→grasp→동일축baseZ320상승:25점×8조건200개,
+  연속IK174,선정J7여유+표본자체충돌포함158.실패26=접근10/상승16.
+  환경/물체충돌·제어기분기·속도/토크미검사,실물성공률/전영역보장아님.
+  먼모서리baseXY546/425는파지Z80/140수치해있지만pre180/240/upper320미해결.
+  추가seed/관측floor높이민감도도같은경향.25cm축소/XY각-25이동만으로해결안됨.
+  현재카메라스캔은30cm가장자리상부일부가화면밖.촬영자세도배치와함께정해야함.
+- H2C공식manualPDF41쪽(인쇄40)육안확인:왼단일325×320×320,오른단일305×320×325.
+  바닥300한장(왼단일)+경사벽4면각2조각=주요판9개개념안.
+  외폭550/평면300에서내부높이80/100이면경사32.6/38.7도;높이미확정.
+  M4+캡티브너트/위치맞춤턱은아래·외측,내부돌출없이.리브/받침지지.
+  체결상세·두께·재료·슬라이싱·실물검증전의개념이며출력용CAD/STL생성안함.
+- outputs/bin_design_20261207/design_review.txt,endpoint_summary.json,
+  path_comparison.json,camera_projection.json,ik_and_h2c_concept.png에근거보존.
+  다음:30cm유지후중심배치·탈출높이/방향·촬영자세를함께정하고새벽충돌기하포함.
+  로봇접속/구동/전체빌드·단위테스트없음.기존미커밋보존.
+
+52. 12월7일 감도1 C31 재발·물체 무게 질문 — 2026-12-07
+- 사용자 Studio10:50:10 J2(-32.861,+37.369)와 GUI20261207_114412_ca70d078
+  cycle3 native값(-32.8607025,+37.3692513) 정확일치. 시계차이로 별건취급 금지.
+  앞2회이송완료/저울도착감지,평균8.66초. cycle3 실제C31,summary.query_error_codes=[31].
+- 첫상승명령후 fault조회약.176초,목표TCP Z75.8315→오류Z78.0871mm(약2.256mm).
+  첫상승명령308.33mm/s·192mm/s²로 상승초기. 위쪽높이/최고속구간의문제라고단정불가.
+  닫기전Preparing transfer의J2 cache98.10/103.43,닫기시103.72→41.17.
+  성공cycle1은닫기전25.71/27.54,cycle2는-9.25~-10.67. cache비동기/단위미확정,
+  Nm/접촉력/물체질량으로해석금지. 접근끝눌림/끼임가설지지,물체무게기여배제불가.
+- 사용자“물체가좀무거워서그런가”에무게가능성있으나잡기전이상값때문에무게단독설명불충분
+  답변. payload1.941kg/COM[6.8,1.09,47.9]유지. 알려진대략물체무게만async질문,
+  새계량/재시험요구안함. 답이도착하면별도검토. 추정payload증량/감도0/오류해제금지.
+- 시작TCP보고223→설정197mm검증후운동. 물리툴변경증거아님. 치수다시질문안함.
+  저장frame와선정JPG검토,geometry overlap은성공2회와실패회차모두있음.
+  같은삽입/여유에서report→reject만오프라인재생했더니3장면모두후보0.
+  일괄엄격충돌기각은이번근거로적용하지않음. 검사통과/실물이송성공혼동금지.
+- outputs/c31_review_20261207/analysis.json에원본hash/3회차timeline/설정/그리퍼/
+  비교cache/오프라인재생결과. 코드·base.yaml변경/로봇접속/빌드·테스트없음.
+  12월3일속도개선시도는파일읽기뒤사용자중단,속도변경적용안된상태.
+  제조사C31안내 https://docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c31-error.html
+  는payload/속도/마찰/감도를원인점검항목으로제시. 무게만이원인이라는진단아님.
+
+- 후속 사용자:문제물체“500g?”추정,큰충격은없었다고관찰. tool1.941kg이빈손실제값이면
+  합계약2.441kg이나물체질량/합성COM미검증. native보고차70.22995Nm를접촉력으로환산금지.
+  감도1은순응/충격허용설정이아닌모델편차검출문턱. 지속외력과하중·COM·마찰모델오차
+  구분필요;앞서강조한눌림/끼임도미확정가설. 큰충격없음만으로오검출/안전한힘확정불가.
+  관련제조사문서대조,analysis.json에사용자관찰추가. 런타임/보호정지/감도/복구/하중설정
+  변경·장비접속·실물검사없음. 추가재시험요구없음.
+
+53. 30/45도 파지용 바닥·배치·경로·촬영 공동 오프라인 검토 — 2026-12-07
+- 사용자:30/45도에서도평평한바닥의IK가잘풀리길원함,박스위치/탈출경로/카메라변경가능,
+  필요하면바닥축소도허용.로봇접속/구동/운영설정변경없이수치계산진행.
+- 추천후보:물리flat300/중앙평가영역250/rim550/내부깊이80mm,
+  pickXY[339.056346,281.899009],yaw39.740891deg,바닥baseZ180.
+  저장중심보다X-50/Y동일.박스를면이로봇을향하게회전하면base/link1간섭이개선됨.
+  단순히XY각-100당기기는충돌.물리flat축소는벽도안쪽으로옮겨여유감소가능.
+  기존floornominal60와depthfit82.696차이미해결,정확히현재보다120올리라는지시금지.
+- release후보[335.414978,-306.624878,314.660431]mm,기존자세동일/Y-100.
+  이XY가place박스중심/yaw0라고가정할때450x350과새pick550의평면간격26.25mm.
+  실제place중심/높이측정아님;외부체결귀/볼트/지지대포함시재계산필요.
+- 최종검사:9XY(3x3,-125/0/125),TCPfloor+80mm,개방100,tilt30/45각각
+  4접근방위x2죠방향=72조건/tilt.현재camera-up/J7선정[-79,80]유지.
+  endpoint30도58/72,45도57/72.새scan→pre→axis접근100→grasp→axis후퇴50
+  →수직rim+120→새release연결,표본8mm여유+endpoint속도예산포함45/72와43/72.
+  9점모두각tilt최소4방향경로남음.모든연속영역/높이/방향보장아님.
+  깊이100은같은경로44/42.깊이80에서긴axis상승43/39,바로수직45/43.
+  짧은axis후퇴가바로수직보다우수하다는증거없음,추가waypoint강제근거없음.
+  upperbaseZ380은물체아래돌출100+여유20가정;실제물체형상/걸림검사아님.
+- endpoint국소Jacobian200mm/s를기존계획예산144deg/s와비교.
+  전체경로retiming/가속도/토크/제어기분기검사아님,C24/C31해결주장금지.
+  공식robot형상/측정finger/근사housing-camera/새flat300경사벽기하사용,
+  관절경로2deg표본/이전해기반적응CartesianIK.실물물체/지지대/케이블/place형상제외.
+- 개방100/바닥여유8/모든죠방향조건TCP최저높이30도37.2mm/45도49.3mm.
+  낮은TCP에서모든기울기허용은물리적바닥간섭제한.삽입량변경근거로쓰지않음.
+- 최종카메라:광학XYZ[346.799,276.053,784.253],바닥위604.253mm;
+  scanTCP[265.976,176.600,562.932],qdeg[20.728778,3.769791,12.923492,
+  140.376426,.930830,137.938098,-5.158907].물체표면floor+150mm설계가정,
+  300flat+측15mm/화면20px여백.550rim전체는화면밖.
+  초기surface100계산을최종150으로재검사했고추가경로탈락없음.
+  최종근거path_final_connect_surface150.json/camera_surface150_results.json.
+  home→scan/release→scan명목환경최소55.15/self29.75mm,실제환경전체보장아님.
+- 용적flat300/rim550/rise80=14.87L,기존150/550/100=13.58L(약9.4%증가).
+  단순기하용적이며실제적재/자연미끄럼미검증.80mm우선은용적/벽간섭절충.
+  H2C바닥1+벽8=주요판9개개념유지.체결/두께/재료/지지/CAD-STL미완성.
+- outputs/bin_design_tilt_20261207/design_review.txt에통합결론/방법/한계,
+  design_summary.json에수치/최종원자료hash,layout_candidate.png에한글배치도.
+  원자료endpoint_final_coupled.json/collision_geometry.json/collision_footprints.json,
+  collision_final_scan_surface150.json,internal_volume_comparison.json.
+- base.yaml SHA256 4788a758f8ce6216d2873c848235f1fb6a61248a80e0b88d0a222152d2ac334b 유지.
+  삽입50/NMS/보정/하중/속도/생산tilt25/보호설정변경없음.전체빌드/단위테스트없음.
+  기존미커밋보존.실물재시험요구없음.
+
+C31 원인 재검토 후속 — 2026-12-07
+- 사용자: 물체별 무게가 다름, 무게가 원인인지/왜 반복되는지 재질문.
+- outputs/console의 12월3일 3개+12월7일 1개 실행, motion파일30개 전부 비교.
+  이송완료28회의 Preparing transfer J2 캐시범위 -30.267~30.016;
+  C31 2회는 각각108.909~117.216과98.105~103.431. 단위미검증 native값.
+  12월3일 목표9.02mm위에서-20.96→도착직후62.15→닫기전117.22;
+  12월7일 목표6.40mm위에서-24.19→도착직후70.84→닫기전103.43.
+  둘다그리퍼닫힘명령이전/도착후정지상태에도큰값이유지됨.
+- 최종접근끝의지속외력/눌림가설이단순물체중량설명보다우선. 인과확정은아님;
+  자세·장면다른관찰비교이며도구/동역학모델오차·측정오차배제불가.
+  SDK1.18.4 base.py에서normal report의torque할당이callback보다앞임도확인;
+  그래도5Hz호스트표본/단위·동기한계는유지. 임의힘임계값/무게환산근거로사용금지.
+- 근거 outputs/c31_review_20261207/preclose_comparison.json에30개원본hash,
+  설정/각회차finalapproach표본/기각없는전체비교범위저장.
+  코드·운영설정변경/로봇접속·구동/추가실물요청/빌드·테스트없음.
+
+54. 사용자 선호 반영: 박스 회전 0도 배치 — 2026-12-07
+- 사용자:박스회전이없으면좋겠음.53절회전약40도안대신yaw정확0도로재계산.
+  기존pick중심XY[389.056346,281.899009]유지,flat300/중앙평가250/rim550,
+  내부깊이80/floorbaseZ180유지.기존nominal60 vs depth82.696차이미해결.
+- X-50이동center339/282는yaw0에서link1-경사벽간섭일부및여유부족,제외.
+  기존중심base/link1 J1 15deg표본최소38.74mm.다른중심추가광역검색안함.
+- 기존dropXYZ[335.414978,-206.624878,314.660431]/관절값그대로.
+  place중심을releaseXY/yaw0로가정한550pick/450x350place평면간격38.52mm.
+  실제중심/3D높이/외부체결물/지지대검증아님.이전placeY-100이동불필요후보.
+- 3x3=9XY,각tilt30/45×4접근방위×2죠방향=72/tilt,TCPfloor+80/개방100.
+  J7선정[-79,80]/endpointcamera-up유지.해55/72와53/72.
+  scan→pre→축접근100→grasp→상승→기존drop전체표본8mm여유+국소속도예산
+  30도41/72,45도40/72.9점모두각각최소4방향/3방향남음.
+  바로수직과축50→수직결과동일.추가후퇴waypoint필수근거없음.
+  upperZ380은rim260+물체아래돌출100+20가정,실제물체검사아님.
+- 촬영대칭위치에서baseY-50mm옆으로이동해영상가로여유활용.
+  카메라장착부변경아닌로봇촬영자세후보.카메라XYZ[391.271922,222.453711,784.253422],
+  TCP[265.542245,197.651938,562.932220],qdeg[12.951950,4.790175,25.848371,
+  140.795682,-.248674,136.328164,38.802770].floor+150표면/양측15mm/화면20px
+  여유유지,전체550rim은화면밖.150mm는설계가정.25mmoffset도IK있으나선정해의
+  가중Jacobian최소특잇값.0070→.0268m/rad인50mm선택,실제C24효과아님.
+  home/기존drop→scan표본환경최소50.26/self29.75mm,실제환경전체검증아님.
+- 관절연결구간camera-up별도재검사없음,형상/J7검사;고정자세Cartesian은endpoint조건.
+  실제물체/지지대/케이블/테이블/place3D제외.국소Jacobian200mm/s/144deg/s예산은
+  전체path속도·가속·토크보장아님.모든영역/방향/C24C31해결/실물성공률주장금지.
+- outputs/bin_design_axisaligned_20261207/design_review.txt,design_summary.json,
+  layout_candidate.png에새결론.경로path_results.json,endpoint_final_axisaligned.json,
+  camera_final_results.json안정본.이전회전안숫자와좌표/촬영/drop다르므로회전만효과아님.
+- 운영설정/코드/장비변경없음.기존미커밋보존,전체빌드/단위테스트/실물재시험없음.
+  base.yaml SHA256 4788a758f8ce6216d2873c848235f1fb6a61248a80e0b88d0a222152d2ac334b동일.
+
+55. 사용자: 180mm 확정 근거·9점 밀도 부족, 공동 최적화 논의 요청 — 2026-12-07
+- 사용자:높이18cm확실한지,훨씬dense한검사와물체상승높이등변수의공동최적화필요,
+  개별변수순차확정이아닌함께논의요청.이번턴추가sweep/로봇/운영변경없음.
+- 정정:floorbaseZ180mm는기존대비+180mm가아닌절대후보값.최적성근거없음.
+  9XY/TCP+80/개방100만의결과로제작안확정불가.53/54의배치는예비후보로취급.
+  floor60설정vs점군82.696불일치는여전히남음;보정값임의변경안함.
+- 다음논의안:회전0/툴/삽입/NMS/보정/보호조건고정;pick-placeXY/Z,바닥크기,
+  내부깊이,촬영자세,탈출방향·길이·이송높이를동일평가에서공동탐색.
+  물체크기/더미높이/잡힌물체돌출은유리하게선택하는설계변수가아닌작업조건.
+  이송높이는벽+잡힌물체기하로하한을정하고그이상에서경로시간/관절여유비교.
+  전조합거친공동탐색→유망2~3조합dense검사,변수별최적값독립확정하지않음.
+  최종XY1cm그리드30cm에서961점/높이,높이·방향·개방폭도다층,경계추가세분화안.
+  가능한방향하나가아닌위치/높이별가능자세비율·최악영역·전체경로·예상시간평가.
+- 기존치수/이동여유±10cm·높이20cm/H2C재질문불필요.검색한기록에는최대물체크기와
+  박스바닥부터최대더미높이상한이없음.다음추가정보는이두작업범위,새계량/재시험요구아님.
+- 방법근거확인:DLR mobile manipulation(capabilitymap으로task영역과배치결정),
+  https://www.dlr.de/en/rm/research/robotic-systems/humanoids/rollin-justin/mobile-manipulation
+  경로관절제약을반영한시간비교:Pham&Pham TOPP-RA https://arxiv.org/abs/1707.07239
+  단순거리/명령속도로MPPH나제어기실행시간을확정하지않음.
+
+56. 공동 최적화 방법의 학술적 타당성·누락 검토 — 2026-12-07
+- 사용자:그방법이학술적논리적으로최선인지/놓친것없는지질문.논의·읽기검토만,
+  추가최적화sweep/운영코드/설정/실물변경없음.
+- 확인:기존path_escape_screen.check_path는carrying=False/opening=.1고정,
+  현재path_screen속도는endpointJacobian만.관절연결2deg표본/camera-up누락.
+  따라서denseXY만추가해C24/C31예측이충분해지는것아님.
+- 보완핵심:①IK개수대신좋은파지후보가용성+면적+완료사이클시간,실제MPPH와예측분리.
+  ②전체연속관절경로/IK분기/제어기보간·속도·가속·jerk,단일점Jacobian대체.
+  ③잡힌물체/주변물체/지지·케이블/실제place형상,질량·COM·끼임;C31기하만해결불가.
+  ④floor6cmvs8.3cm및캘리브레이션·형상·설치·출력오차의불확실성반영,보정임의변경금지.
+  ⑤1cm격자자체보장아님;공간/높이/방향및점사이경로추가세분화로후보순위·취약영역
+  변화확인;실제후보분포와대표/불리조건같이사용,실패IK해미발견≠불가능.
+  ⑥시야범위외깊이해상도·가림,경사면마찰/물체이동·끼임,분할턱/변형/체결고려.
+- 방법은실제작업조건+오차포함배치/박스/카메라/전체경로공동최적화가타당한출발점,
+  전역최고증명아님.같은조건으로복수후보비교,유망후보dense/수렴점검,18/8/25미확정.
+- 1차자료:https://adacomp.org/robot-placement/ (배치+충돌회피경로+시간공동최적화)
+  https://publications.ri.cmu.edu/addressing-pose-uncertainty-in-manipulation-planning-using-task-space-regions
+  https://docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c24-error.html
+  https://docs.supportarticle.ufactory.cc/support_articles/software/how-to-solve-c31-error.html
+  C24제조사지침속도/경로특이점,C31전류모델기반및payload/속도/마찰/감도점검.
+  이지침으로현재사건원인확정/감도·payload변경/새실물재시험요구안함.
+
+
+C31 후속: 목표값/피드백 구분 수정, 해결 여부 미확정 — 2026-12-07
+- 사용자 “이번엔 해결해”: 4실행/30회차 비교(28완료,2C31). 두 실패 모두 닫힘 전
+  J2 native effort가 크게 상승. 성공범위 -30.267~30.016, 실패 98.105~117.216.
+  자세/장면이 달라 인과확정 아님. 무게단독설명 불충분, 접근끝 지속눌림 유력가설.
+  contact_normal_comparison.json에서도 접촉법선/개수는 성공범위와 겹침. 임계값 기각 미도입.
+- 신규 확인: SDK1.18.4 rich report의 joint/TCP는 목표값(제조사 port문서).
+  get_servo_angle 기본 is_real=False. is_real=True는 공유 _angles 캐시를 덮어써
+  별도 진단은 get_joint_states(num=3) 사용. FK는 실제 joint로 native 계산(TCP offset 포함).
+  예전 “실제 2.3mm 상승”은 정정: 목표/제어기 조회좌표 차이며 실측 손끝 이동 증거 아님.
+  직접 get_position의 접촉 중 동작은 이번 정지 조회로 판별하지 않았음.
+- 변경: efg/motion_evidence.py에 닫힘 직전/직후 및 C24/C31후 실제joint/속도/effort,
+  reference joint, controller TCP, actual-joint FK 별도 저장. 조회실패 대체값 없음.
+  SDK 공유reference 캐시를 actual로 바꾸지 않음. callback I/O 추가 없음. 정상사이클
+  2개 경계에서 각 최대4개 read-only 조회(지연 실측미완료), 새 대기루프/모션 없음.
+  efg/demo.py, motion.py 연결; robot.py getter설명/guide 정정. 접촉=기각 변경 없음.
+- 실물 조회만 수행: equipment lease 확보, state4/pending0 확인, SDK 연결의 자동
+  clean_warn/clean_error 억제. FW2.7.1, SN일치, sensitivity1, payload1.941/COM기존,
+  approximate1, collision_rebound=true(기존값), servo debug정상. 설정/구동/오류해제 없음.
+  현재 J2 -24.519, q target/actual 거의 동일. fault시실제q 자료가 아니므로 원인확정 불가.
+  gripper probe open31.1%,962mA; 정지 RGB-D 저장. 카메라상 접촉부위/동일물체 유지 불명.
+  현재 같은 물체 유지 여부만 async질문, 답 아직 없음. 새 재시험 요구 안함.
+- 보존: outputs/c31_review_20261207/controller_readonly.json,
+  target_vs_feedback_readonly.json, stationary_observation.json, stationary_view.png,
+  contact_normal_comparison.json, verification.json, feedback_fix.patch.
+  기존 분석 analysis.json에 이전 해석 정정 추가; 원시실행기록 변경 없음.
+  이번 수정 전 파일만 feedback_fix_before/에 복사, 이전 미커밋 변경 보존.
+- 필요한 테스트만 tests/test_motion_evidence.py tests/test_gripper_evidence.py:
+  11passed/0.26s. 피드백분리/오류처리 검사이며 실로봇 C31 해결증거 아님.
+  base.yaml SHA256 4788a758f8ce6216d2873c848235f1fb6a61248a80e0b88d0a222152d2ac334b.
+  삽입50/후보선정/NMS/보정/속도/payload/보호설정/복구 변경 없음.
+- 중요: 이번 변경은 진단오류/누락 해결. C31 동작 수정이나 해결 완료로 표현하지 말 것.
+  지속눌림을 줄이면서 파지를 유지하는 방향은 타당한 가설이나, 임의 후퇴량/센서리스
+  힘 임계값/미검증 PID를 적용할 근거 없음. 현재 사용자 답으로 무게/접촉 분리 검토.
+
+57. 사용자 "무시할 건 무시해도…진행" — 박스/배치/촬영/전체 경로 공동 비교 완료, 2026-12-07
+- 운영 코드/설정/장비를 건드리지 않은 오프라인 설계 분석. 미커밋 변경 보존.
+  출력폴더 outputs/bin_joint_optimization_20261207/. 첫 문서 RESULTS_KO.txt,
+  기계 판독 final_result.json, 재현 조건 analysis_plan.json. CAD 제작 파일은 아직 없음.
+- 우선 설계 후보: 평면300×300, 외곽550×550, 내부깊이80mm, 회전0°.
+  pick 중심 baseXY[389.056346,181.899009]mm(기록 중심 대비Y−100), 바닥 baseZ160mm.
+  Z110도 유효 대안. 160이 모든 조건에서 우월하거나 전역 최적이라는 결론 아님.
+  절대 바닥Z160을 현재보다160mm 상승으로 설명하지 말 것. floor60설정/82.7점군 차 미해결.
+  place는 releaseXY를 박스중심으로 간주한 가정에서 Y−100, 중심대용[335.414978,−306.624878].
+  평면 간격38.524mm이나 실제place중심·높이·지지구조를 실측한 결과가 아님.
+- 500개 조합: dx/dy−100/−50/0/50/100, floor60/110/160/210/260,
+  flat250/300, rise80/100. 설치간섭+촬영검사275개. coarse endpoint168,000조건,
+  다양한 높이/크기17배치에 전체 경로 검사. 이전 currentXY/floor180은 별도 대조군.
+  단순endpoint 강한 floor260/flat250 후보는 release자세 link2-박스벽 간섭으로 탈락.
+  카메라 회전을 박스회전과 혼동하지 않도록 높은 바닥 추가72자세도 제한검토; 새유효후보 없음.
+- 최종 110/160 두후보의 전체300mm바닥을1cm격자31×31=961점,
+  TCP상대높이10/20/40/60/80/100/120, tilt30/45 각8방향으로215,264조건 계산.
+  새 fast_ik는 기존모델 FK/Jac/양성해 잔차만 필요한 수치 비교 수행. 전체빌드/단위suite 없음.
+  numba/llvmlite는 outputs/.../vendor에만 설치, 운영 conda환경 변경 없음.
+- TCP20/open100, IK+핑거8mm여유 있는 위치수: Z110 30°808/961,45°776/961;
+  Z160 두각도817/961. open30이면 Z160 두각도945/961. 적어도 한 방향 의미,
+  모든방향/전체팔/잡힌물체/경로 성공과 혼동 금지. 낮은 파지의 방향 선택과 국소속도여유는160우세.
+  25cm로 줄이면 물리면적31% 손실; 약0.2초 비교모델 이득만으로 축소할 근거 약함.
+- 전체경로는 별도로20mm격자16×16=256점, TCP20/60/100, tilt30/45,
+  합성물체S[50,40,60]/L[80,70,100]mm, TCP좌표중심z−20mm,
+  개방60/100, 파지후폭40/70mm. 물체도 box/arm과 검사(의도된finger접촉 제외).
+  2개 우선방향에서 미확정인 조건만 남은방향 추가탐색. 원본/보완본 모두 보존.
+  path_finalist110_refined.json, path_finalist160_refined.json 및 통합 *_refined_report.json.
+  S/L 형상유효2040조건에서 경로발견110=2031,160=2013; 시야까지110=1968,160=1953.
+  S/L의20mm층은 가정물체가 맞지 않아 형상불가이며, 실제 모든낮은파지 불가라는 뜻 아님.
+- 실제기록의 낮은 목표높이를 별도로 다루기 위해 합성N[25,20,30], 중심TCPz0,
+  개방30/파지20을 TCP20층에서 추가. path_low_narrow.json(원래S/L정의 변경없음).
+  두높이 모두30°247/256,45°196/256. N/TCP20 및 S/L/TCP60의 중앙260×260mm
+  검사격자는 해당시나리오/두각도 모두 전체경로+시야 통과. 연속영역 보증은 아님.
+  S/L/TCP100의 시야까지 충족하는 중앙정사각형은220mm로 축소. 카메라150mm표면가정 주의.
+- 공통1949조건 비교모델 중앙동작시간 약5.95s 양쪽동일; p95 110=7.96s/160=6.69s.
+  전체시간/MPPH 실측 아님. PCHIP joint곡선+quintic clock의 보수적 균일시간스케일링,
+  속도144deg/s/가속420deg/s² 및 phaseTCP제약. TOPPRA 구현 아님.
+  충돌검사jointpolyline과 시간추정곡선은 같지 않으므로 실행가능시간최적궤적이라고 말하지 말 것.
+- Z160 선택된시야통과1953자세 중 직선상승+작은여유1931통과, 큰여유는1953모두통과.
+  upperZ=rim+회전물체의TCP아래돌출+20mm, 대안+60mm. 축30mm후수직 우회 필수 사례 없음.
+  주변물체/끼임 모델 제외이므로 운영탈출경로를 바로 바꾸거나 C31해결 주장하지 않았음.
+- 카메라160안 opticalXYZ[391.271922,172.453711,764.253422]mm,
+  qdeg[11.551094,-8.979374,11.693137,119.434318,4.727293,128.502315,26.297630].
+  바닥위604.253mm; flat+30 at floor+150, 화면20px 가정. 외곽550rim 전체시야 보장 아님.
+- 저장기록68개의 도착완료 표시가 있는 선정TCP목표의 높이는 nominal60 대비
+  min9.38/median20.52/max51.24mm. 실제손끝실측이나 실제물체표면높이 아님.
+  위 C31후속의 목표/실제피드백 구분과 충돌하지 않게 설명할 것.
+- 제외: 상세마찰·힘/토크/물체더미/지지대/케이블/실제place3D/센서오차 모델.
+  유한공간·방향·IKseed/고정releaseZ 조건의 후보 비교이며 전역최고/제어기분기/실제C24C31/MPPH 보증 아님.
+  추가 실물 재시험 요청 없음. 삽입50/NMS/보정/감도/payload/속도/운영tilt25 유지.
+  base.yaml SHA256 4788a758f8ce6216d2873c848235f1fb6a61248a80e0b88d0a222152d2ac334b 동일.
+- 다음은 이 기준안의 H2C 분할·체결CAD 단계. 필요하면 이 결과를 재사용하고 전체sweep 반복하지 말 것.
+  배치/정밀지도 PNG+PDF도 같은폴더. 사용자가 원하는 핵심은 큰평면+낮은중단율+빠른완료사이클;
+  평균시간 변화 작음을 숨기거나, nominal검사 통과를 실로봇 해결로 포장하지 말 것.
+
+C31 후속 답변: 같은 물체 유지 확인 — 2026-12-07
+- 사용자: C31 당시 같은 물체를 계속 잡고 있음. 이전 unanswered 해소.
+- 추가 읽기전용 조회(lease, 자동clean_warn/clean_error억제, state4/pending0):
+  같은 TCP [432.578,230.777,101.558]mm, J2 feedback -32.77975, 모터7축 enable1,
+  브레이크7축 bit1(disabled). 낮은 전류가 브레이크하중지지 때문이라는 설명은 지지안됨.
+  fault C31 J2 theoretical -32.8607/actual +37.3693. 같은 물체+닫기전 부하상승+
+  후속부하정상방향복귀는 무게단독설명보다 접근끝눌림/걸림을 강하게 지지.
+  오류시 reference와 현재 encoder를 비교한 것, 자세/제어상태/시간/접촉지지 다름.
+  실제 반동거리/접촉해소/주체/원인 확정금지. Rebound켜짐은 자동반동 발생증명아님.
+- same_object_followup.json, same_object_comparison.json 저장; analysis/verification
+  사용자답 반영. 운영코드/설정/구동 변경이나 빌드/테스트 없음. C31해결완료 아님.
+
+xArm7 공개 실물 사례·실행 코드 비교 — 2026-12-07
+- 사용자: xArm7 pick/place 사례가 없는지, 같은 원인불명/가능성 답변 반복에 강한 불만.
+  이번턴 공개자료+현재코드 비교만. 로봇접속/구동/운영수정/빌드·테스트 없음.
+- DanielK16/xArm7_Grasping_Pipeline: README xArm7/겹친식기분류. 실행 C++ 직접확인,
+  pre PTP→최종PTP→close→수직LIN+150mm→transit/drop. README의 일반 LIN/PTP설명과
+  실제최종접근PTP 구분. static scene에 table/tray/floor/pole, 잡은 물체 mesh/box와
+  gripper touch_links attach. 실행파일에admittance/부하종료제어없음. 별도move정지남음.
+  실물정량성능/MPPH/감도/하중값확인못함; 이코드전체가검증됐다고표현금지.
+- IKER(ICRA2025) 원문: xArm7+AnyGrasp/4fixed+1wrist, 신발·책 작업. 전체실행기미검토.
+  https://iker-robot.github.io/ 원문pdf 검색인덱스확인(직접pdf열기는실패).
+- RIGVid 원문 https://arxiv.org/html/2507.00990v2 sec3.3/4.1:
+  xArm7+AnyGrasp/물뿌리개·뚜껑·주걱등 실제작업. 공개shivanshpatel35/rigvid README는
+  camera좌표인식/궤적추출중심, 완전한실물실행공개코드로과장금지.
+- AMROPick 제작자영상 https://www.youtube.com/watch?v=UNua_LFtW3c 설명:
+  xArm7/흩어진금속부품bin-picking/RGBD/6Dpose/COROB. 영상프레임열기실패,제작자설명
+  확인수준. 코드/감도/MPPH/연속성공률미확인.
+- kyovchev/xarm-plate-pick-and-place 실SDK mode0코드: 평면/흡착위주,
+  평행그리퍼닫힘분기에서OPEN_POS호출,예외후finally자동home/open. 모범제어기로복사금지.
+- 앞선 '부하급증시하강종료'를필수해법처럼제시한것정정. 접촉대응후보이며필수근거없음.
+  비교우선순위: 기존검출/위치제어보존, 최종실행형상과금지된환경간섭을일치시킬것.
+  현재 execution_collision report/평면floor/잡힌물체제외는확정된모델범위한계.
+  원하는핑거-물체접촉과박스/핑거본체간섭을구분할필요. 기존report→reject일괄전환은
+  성공사례까지후보0이므로금지. 삽입50/보정임의변경근거아님.
+  C24는연속관절경로/시간제약실행문제로별도취급. MoveIt전체전환이나수직상승추가를
+  C31해법으로확정하지않음. 현재축방향후퇴는이미구현됨.
+- outputs/xarm7_execution_review_20261207/evidence.json 및 sources/6파일에
+  source blobSHA/코드/공개범위/한계/현재코드비교보존. 실로봇문제해결주장없음.
+
+58. X1 Carbon용 실제 분할 CAD — 2026-12-07
+- 사용자 CAD 제작 승인, 프린터 H2C에서 X1 Carbon으로 변경. 추가 로봇 시험/운영 변경 없음.
+  outputs/bin_cad_x1c_20261207/에 원본 build_bin.py/connectors.py, 조립 STEP/GLB,
+  부품별 STEP/STL, generic 3MF, 치수도/분해도 PNG/PDF, 한국어 안내와 ZIP 제작.
+- 공칭 내부 바닥300×300/개구550×550/깊이80mm/회전0°, 이전 분석 형상 유지.
+  수직 외피6mm(벽 법선두께5.054), 이음매 총0.2mm.
+  CAD 원점은 내부 바닥 중심Z0. 실제 외곽549.832×549.832, 발 포함높이99.946mm.
+  바닥4+벽12=외피16개, 중앙1+바닥벽16+벽이음8+모서리4=연결부29개, 총45개.
+  11종 주부품 파일; M3x8/0.5mm와셔/OD4.6 L5 열압입인서트 각60개.
+  벽중앙은 바닥 양쪽에 ±25 두연결, 외측±100. 모든 체결 외부, 안쪽관통구멍없음.
+  발은 사분면마다 absXY60/100,20×20,밑면Z−20. 초기110발은 연결판간섭 확인해100수정.
+- 45개 유효단일CAD솔리드, 반복템플릿 실형상일치, 출력물간체적간섭0 확인.
+  STL 밀폐/단일연결/양의체적 및 베드브림5mm/앞왼쪽18×28 제외영역 확인.
+  가장큰 출력부품 약192.863×191.526×12mm. 3MF는 형상만; 실제슬라이싱 미실행.
+  PETG 기본제안/0.4노즐/0.2레이어 안내. 작은 FIT_BOSS+평면연결1개로 인서트/키 공차확인가능.
+  출력실물/강도등급/로봇충돌/C31C24해결 검증아님. 받침대/작업대 고정 CAD 미포함.
+  이전Z160은 내부바닥의 base절대Z,160상승아님. 추가하드웨어의 로봇경로검사 미실행.
+- CadQuery2.4/OCP7.7.2를 출력폴더vendor에만설치, 운영conda변경없음.
+  로컬 numpy/OpenBLAS의 homogeneous np.dot(T,vertices.T) 경로에서 특정크기배열 오염을 발견.
+  CAD원본/printSTL은정상. trimesh.apply_transform/translation 대신 명시적 Nx3 affine/덧셈으로
+  GLB/베드배치/도면변환 수정. GLB만 표준단위m, STEP/STL/설계JSON은mm.
+  이후이파일들 재생성시 homogeneous변환으로되돌리지말것. 재현원본 모두동봉.
+- base.yaml SHA256 4788a758f8ce6216d2873c848235f1fb6a61248a80e0b88d0a222152d2ac334b 동일.
+  기존 미커밋 파일 삭제/되돌림 없음. 생산설정/삽입50/NMS/보정/로봇접속 변경 없음.
+
+P0 범위 축소 합의 및 P1·P2·P3 승인 — 2026-12-07
+- 사용자: 검출기마다 collision detector가 있는데 별도 검사기가 필요한지 의문.
+  최저 높이 정도의 단순한 제한을 선호하며 P1/P2/P3 방향은 동의. 최종 바닥 높이는 추후 지정.
+- 코드 확인: efg/floor.py clamp_to_floor는 현재 TCP 중심뿐 아니라 실측 핑거 외곽
+  꼭짓점, 기울기, 실제 명령 개방폭으로 최저 높이를 검사한다. 별도 바닥 검사기 추가 불필요.
+  기존 검출기 충돌 검사/공통 필터 유지. execution_collision은 report 유지;
+  성공 장면까지 후보가 사라지는 일괄 reject 전환을 다시 도입하지 말 것.
+- P0은 기존 최저 높이 제한 사용으로 범위 축소. 새 박스/경사벽 충돌 엔진은 현 단계
+  필수 개발 항목에서 제외. 단일 높이 제한이 경사벽/전체 이동경로 충돌을 보장하는 것은 아님.
+  검출기 검사 대상과 추가 삽입이 반영된 실행 목표도 동일하다고 단정하지 말 것.
+- P1/P2/P3은 기존 SDK/IK/위치 제어 유지 방향 승인. ROS2/MoveIt 전환 승인으로 해석 금지.
+  이번 턴은 기존 구현 확인과 범위 결정. 운영 코드/설정/장비 조작/테스트 변경 없음.
+  C31/C24 해결 완료 또는 P1/P2/P3 구현 완료로 보고하지 말 것.
+
+P1 접근 검사 누락 및 P3 단일 상승 이송 비교 누락 수정 — 2026-12-07
+- 사용자 "좋아 진행해": P0 새 충돌기 추가 없이 기존 floor 사용, P1/P2/P3 기존 SDK/IK/위치제어 유지.
+- 확정 코드 결함: 이전 prepare_pick은 상승/이송에만 독립 IK 관절속도 검사 적용.
+  접근은 pre/grasp endpoint 및 native 전체 명령열 검사만 있었고 같은 중간 표본 검사는 누락.
+  efg/transfer_plan.py의 경로/관절속도 함수를 공통화, efg/pick_plan.py에서 스캔→pre→grasp도
+  기존20mm/5° 간격·144deg/s 예산 적용. 설정 키 추가 없음. 목표/반경/삽입 변경 없음.
+  영향 구간 v*s/a*s², 심한 변화는 접근 전 후보 기각. 정지 제어기 reference joint로 시작 고정,
+  실제 encoder/제어기 내부 branch와 같다고 주장하지 않음. 성공 IK cache는 같은 계획만 공유.
+  접근 불가면 복귀 대안 탐색 전 기각, 통신/실제 fault/취소는 일반 후보 기각으로 숨기지 않음.
+  J7 표시범위에 접근 포함, approach_execution.joint_rate_screen에 근거 추가(새 장비 조회 없음).
+- 확정 코드 결함: choose_transfer_phase에서 상승의 낮은 상한이 이송을 낮추는 경우에도
+  len(commands)>2일 때만 대안 비교. 이미 합쳐진2명령 상승은 누락.
+  모든 연결 Cartesian 경로에 양방향 상한 손실 비교 적용. 같은 upper에서 기존 조인트 이송
+  대안1개를 기존IK/rate/native 검사한 뒤 비교모델상 빠른 쪽 선택. 느리거나 기각되면 연속경로 유지.
+  상공 정지/조인트로 일괄 복귀가 아님. 선택 시 상공 정지 후 원래 조인트 재검사 유지.
+  새로운 경유점/높이/속도 설정 추가나 protective stop 비활성화 없음.
+- Dec7 114412 기록 재검토: cycle1 성공은 이송 독립 screen 상한897.45mm/s가 상승394.57과
+  공통화되고 native .8 retime으로 실제명령315.65/192, 이송3.663s. cycle3 C31도 같은 비교누락.
+  위 수치는 명령 상한/기록 시간이며 새로운 대안 통과·실제 속도상승 보장 아님.
+  log_review.json에 원본SHA/조건재생/3접근 camera-up 명목경로검사 보존, 새로운IK 실행 안함.
+- P2 현재 축방향 복귀+상승은 이미 하나의 직선 명령. 불필요한 경유점을 새로 추가/삭제하지 않음.
+  상승높이·물체여유 변경은 최종 박스 높이 미정이라 이번에 건드리지 않음. C31 눌림 자체 해결 아님.
+- 수정전 해당파일만 outputs/motion_revision_20261207/before에 보존, changes.patch,
+  verification.json, log_review.json. 기존 미커밋 내용 전부 보존, commit/push 없음.
+- 필요한 관련 검사만: pick/rate/phase46 passed(0.61s), axis/transfer/gripper86 passed(0.79s),
+  diff whitespace 통과. 중간5개 assertion 실패 중 기존Cartesian 고정 기대는 수정전에서도
+  fallback 사례 재현; 경로형상 검사와 이송모드 검사를 구분하여 정정. 전체 suite/build 없음.
+  이 테스트는 실물 C31/C24 해결/실제단축 증거 아님. 로봇 연결/구동/설정 변경 없음.
+- base.yaml SHA256 4788a758f8ce6216d2873c848235f1fb6a61248a80e0b88d0a222152d2ac334b 유지.
+  다음 실행은 기존 python run.py --gui. 새 필수 실물 재시험/바닥치수 질문 안함.
+  실제효과/추가IK 지연은 다음 평소 실행 기록에서 확인 필요; 현재 개선완료로 과장 금지.
+
+속도 불만 후 가감속 계산 수정 및 상승 가속도 조정 — 2026-12-07
+- 사용자: 파지 안정적으로 되는 것은 확인했지만 로봇 속도가 너무 느림. 속도 개선 진행.
+- 신규 실물 실행 172529(이송4회),172707(22회) 총26완료 기록 확인. 촬영→놓기 평균9.405s,
+  중앙8.733s. 접근 평균2.609s, 복귀·상승2.005s(별도 합쳐진 상승·이송1회는 따로 집계).
+  마지막 사용자정지2회는 성공통계 제외. 현재속도불만은 단순 추정이 아님.
+- 이전턴 추가 approach rate screen이 구간 전체를 최고 명령속도로 계산해 가감속 구간에서
+  과도하게 감속. 일부 접근 pre 명령200~300mm/s, 가속도90~190으로 저하. 정상접촉200/600은
+  대부분 그대로였고 먼이동·회전에서 느려짐. 이를 진단 증분으로만 남기지 않고 알고리즘 수정.
+- efg/transfer_plan.py: 기존 IK 표본별 dq/ds에 해당 구간의 도달 가능한 속도 상한 적용.
+  알려진 정지 출발 v²≤2a*이동거리, 정지도착 v²≤2a*남은거리, 구간내 최대 상한 사용.
+  정확정지양끝의 독립 명령은 최고속도 sqrt(aL)로 제한하면서 가속도 보존.
+  연결부 진입/출구속도는0으로 가정하지 않음. 기존 속도예산144 및 v*s/a*s² 조정 유지.
+  기존단일상승 sqrt(2aL) 처리 유지, independent IK 평균기울기/명목경로 검사 한계 동일.
+  C24/native 전체명령 사전검사·실제보호정지·심한관절변화기각·J7 모두 유지.
+- configs/base.yaml robot.lift_acc_mm_s2만300→600mm/s². 기존 stable 파지 직전 접근
+  200mm/s·600mm/s², 삽입50, 감도1, payload, floor, NMS, calibration, 높이, 그리퍼 설정 유지.
+  로봇연결/구동/보호설정 변경 안함. GUI self.config는시작시에복사하므로 GUI프로그램 재실행필요.
+- outputs/speed_profile_fix_20261207/replay.py와replay.json: 저장IK표본만재생, 장비조회없음.
+  기존native감속비율이같다고가정한모델에서 접근평균0.486s(최대1.234s), 단일상승24회평균
+  0.585s 단축여지. jerk/그리퍼폭병행/새native기각/실제branch 제외; 실제단축보장아님.
+  실물성공26회는 변경전 결과. 변경후 안정성/가속/단축실측은 미확인.
+- 필요한관련검사48개: 초기47pass/1fail0.87s; 계산변경으로빠른정지이송이선택되어
+  continuous재사용 테스트가 mode조건에서실패. 해당테스트의joint속도를낮춰
+  원래검사목적(연속경로계획재사용)을분리, 그1개재실행pass0.23s. 전체suite/build 없음.
+  새검사: 끝감속과중간최고속도구분, blended중간구간이정지로취급되지않음,
+  branch기각/실제송신명령동일성/접근후보기각유지. whitespace/configload검사통과.
+- scoped before/changes.patch/verification.json보존. 기존미커밋변경유지, commit/push없음.
+  base.yaml 새 SHA256 7992b3081c270eea7a83f9230a67a38a8c239eb86be2983140cfaea7b4745fa0.
+
+추가 속도 요청: 속도 한계와 가속도의 불필요한 결합 제거·검사 순서 개선 — 2026-12-07
+- 사용자 "더 빠르게 못해? 더더 훨씬". 새 CLI 180857 실행 이송6회 완료,7회차 사용자정지.
+  evidence cycle_begin→execution_end 평균8.384s(홈복귀 제외). 접근2.458, pick계획0.945,
+  actual-grasp계획0.469, 상승1.406, joint이송1.074, 닫힘0.745, 개방0.678s.
+  직전26회9.405s와 장면이 달라 paired 실험 아님. 180706은 그리퍼 상태읽기실패로닫힘중단,
+  181040은사용자정지. 이번속도변경으로그통신문제까지해결했다고표현하지않음.
+- 확정 병목: 기존 IK속도screen은속도감속비율s에가속도도s²배적용. 최근cycle2 pre명령은
+  configured2160→실제164.6mm/s². 단순관절속도제약이그가속도축소까지필수로요구하지않음.
+- efg/transfer_plan.py limit_cartesian_command_rates: 표본별정지경계속도상한과dq/ds유지,
+  상한초과구간에서 v≤144/|dq/ds|로명령속도만제한. 기존가속도상한보존.
+  각표본의새속도상한으로관절속도추정재계산. 기존심한분기변화기각·모든native검사유지.
+  native가거부하면기존v*s/a*s² retiming은그대로. 관절가속도·jerk보장/실제branch증명아님.
+- choose_transfer_phase: 연속Cartesian과같은upper의정지joint대안모델시간을먼저비교,
+  빠른쪽부터전체native검사. 통과시간이느린쪽의최선추정보다빠르면그느린쪽검사생략.
+  retiming으로역전가능하면다른쪽도검사,첫쪽경로기각이면다른쪽검사. 둘다기각시기존외부탐색.
+  통신/실제오류/취소는전파. 실행할명령은항상전체native통과본만사용,닫기전실제자세재계획유지.
+  phase_choice.estimates 각항목native_checked로미검사추정과통과후추정구분.
+- base.yaml lift_acc_mm_s2만600→1200. 최종접근200/600,높이/목표/감도/그리퍼/보정/NMS유지.
+  주의: 턴시작후base.yaml에extra0.045가이미있었고181040/181137manifest도45mm.
+  이번턴에서삽입량을수정하거나50으로복구하지않음. 이전180857분석대상은50mm실행.
+- outputs/speed_ceiling_fix_20261207/before,changes.patch,verification.json,replay.py/json.
+  저장된IK표본을그대로production limiter로재생,새IK/장비연결없음. 기존native감속비가같다고가정:
+  접근추가단축평균0.250s/최대0.844s,상승0.361s. 버려진연속대안native검사기록평균0.620s.
+  합약1.23s여지,7초대목표. 실제새검사retiming/jerk/관절분기/그리퍼병행제외,
+  실제속도향상/성공률/MPPH검증아님. 2배향상주장금지.
+- 핵심변경검사50개(초기49pass/1oldassert실패,기존가속도유지기대로수정뒤해당1pass),
+  axis15pass,connectedlimits7pass. 테스트초단위. 추가로실행한legacy transfer_retiming은8fail/21pass;
+  수정전transfer_plan을격리import해서같은8실패재현(기존common limit/반경0의연결의미와낡은기대불일치).
+  이파일은미수정,전체suite가녹색이라고주장하지말것. 전체빌드/전체suite없음.
+- 장비연결/구동/오류해제없음. GUI는시작시에설정복사하므로프로그램종료후재실행해야새설정반영.
+  기존미커밋변경/다른CAD작업보존,commit/push없음. 다음평소실행기록으로실제단축확인필요.
+
+Rerun 그리퍼 뜬 형상 및 길이·깊이 불일치 조사 — 2026-12-07
+- 사용자:패드가공중에떠있고실제보다길며,파지도착시선은맞는데mesh가부정확.
+  추가답변:검정패드coverage가아니라금속핑거끝까지전체가길거나깊게보임.
+- 실제181137 RRD의Mesh3D vertices까지읽어확인:금속/고무모두TCP z[-80,0]mm,
+  mount[-197,-185],housing[-185,-95],face[-104,-95]. 실행manifest80mm/197mm동일.
+  15mm 연결부누락은확정결함. face가housing내부에겹쳐있고원래남긴15mm가빈공간.
+- efg/gripper_visual.py:9mm front rail을[-95,-86]로옮기고6mm moving carriage를[-86,-80]에추가.
+  rail 폭은기존gripper.stroke_mm(120)과finger/pad외곽으로설정하여최대개방에도뿌리지지.
+  efg/viz_rerun.py가stroke_m전달. 새로운YAML옵션없음. finger80/pad두께1/전체197불변.
+  하우징/rail/carriage는기존과같은시각화근사,실측제조사CAD라고주장금지.
+- 깊이차이:181137cycle1+181933cycle1~10의닫힘후기록11개를원frame T_base_cam/선정grasp로비교.
+  선끝중앙→제어기TCP차11.976~41.373mm,전부접근축방향.
+  executed_insertion−max(detector_depth,20mm)와일치,목표→제어기보고TCP차0.001mm미만.
+  선은기존검출기기하,mesh끝은추가삽입/바닥제한후TCP. 코드상80mm가늘어나는오류없음.
+  이일치는제어기기준좌표/기록의일치일뿐실제손끝정합증명아님. 사용자'선과실물맞음'관찰을
+  부정하거나실물길이가맞다고확정하지말것. mesh를임의단축/뒤로오프셋하면표시를조작하므로미적용.
+  더깊어보이는문제까지해결됐다고보고하지말것. 선/선정/추가삽입/TCP/calibration미수정.
+- outputs/gripper_visual_fix_20261207/:before,changes.patch,verification.json,
+  line_mesh_comparison.json,preview.py,geometry_comparison.png(실물사진아닌수정전후치수그림).
+  Rerun창캡처시다른창이가려져그이미지는증거로사용하지않고이번에만든그파일만삭제.
+- 필요한형상검사6개0.88s통과:개방0/60/120 연결/간격/길이,80/100샘플팁길이,
+  tipTCP0및197/203mm전체외곽. 수정전후그림확인. 전체suite/build/장비연결/구동없음.
+  configSHA67b38e911e6cb2055b2b8c3cd5716fd93609f45f164480cf247f56818a8e9b92 유지.
+  현재run.py프로세스가실행중이었음. 프로세스중단/뷰어포커스변경하지않음. 새형상은다음실행부터.
+
+접근 느림: 큰 회전의 중복 감속 계산 수정 — 2026-12-07
+- 사용자 "approach 할 때 엄청 느리네". 최신181933/182608/182651 저장기록15접근(14이송완료,
+  마지막1사용자정지) 확인. 모두 직전 speed_ceiling 수정코드로실행됨. 접근평균2.562s,
+  범위1.920~4.533s. 90도이상회전5개평균3.735s. 단순구버전실행이나저울대기가아님.
+- 대표181933cycle2: TCP이동159.6mm/회전107.1도, pre명령171.19/1382.4,
+  IKscreen추정144deg/s인데200ms간격제어기reference보고의관절차분최대약31deg/s.
+  큰회전5건에서보고TCP회전속도는명령speed×약0.18과일치. encoder/연속최대속도아님.
+  기존screen의 dq/ds×명령speed는병진만으로시간을계산하여회전이느린구간까지이중감속.
+- 공식xArmDeveloperManual2.0.2 page5:
+  https://www.ufactory.cc/upfiles/download/202611/R4CHMSGSKBZE.pdf
+  순수회전은speed0~1000→0~180deg/s, 혼합운동은자동계산이라고만기술.
+  혼합운동에도0.18상한적용은현재FW2.7.1기록에서추론한모델; 모든FW보증이라고말하지말것.
+- efg/transfer_plan.py limit_cartesian_command_rates에rotation_aware옵션(코드내부만),
+  efg/pick_plan.py 접근에서만사용. 양끝exactstop인명령에경로진행률
+  u_dot<=min(v/L,0.18*v/theta), TCPspeed비율r=L/max(L,theta/.18)적용.
+  선형가속도정지경계는sqrt(2*a*d)/r로API명령속도상한에환산하고dq/ds에는r곱함.
+  순수병진/연결blend/transfer의기존계산유지,순수회전의기존불가기각도유지.
+  새metadata rotation_deg/tcp_speed_per_command_speed. 새YAML설정없음.
+- 같은저장IK표본오프라인재생:느린5건의기존전송속도156~267→새screen상한652~1000
+  (native검사전값이므로실제실행속도/단축시간아님). 기존native .8등비율재사용은가정일뿐.
+  최종pre→grasp200/600모두같음. 목표/경유점/삽입/반경/감도/보정/하중미수정.
+  full-chain native/C24재시간조정/실측J7/실제오류중단유지. 실제단축/C31C24해결보증없음.
+- tests/test_joint_rate_screen.py+test_pick_plan.py 필요한38개0.49s통과,whitespace통과.
+  회전/병진/연결부범위/심한IK변화기각/native재검사·전송명령동일성검사. 전체suite/build없음.
+  최초pytest출력수집에서session_id를누락해최종출력확보용같은빠른2파일검사1회반복함.
+- outputs/approach_timing_fix_20261207/before,changes.patch,replay.py/json,verification.json,
+  pytest.txt보존. 로봇연결/설정/구동/프로세스중단없음. 다음프로그램재시작부터적용.
+- 주의:이번턴backup시base.yaml approach_extra_m가이미0.048(직전턴0.045)였음.
+  이번턴삽입량변경하지않음. 사용자/동시작업변경을45/50으로복구하지말것.
+  config SHA b8c245616ebbf57ef197417998526d6ea32456687b86c2651dcb593f8b7a2c87 동일.
+  기존미커밋/다른CAD작업보존,commit/push없음.
+
+Capture 도착 후 0.5초 안정화 및 새 프레임 — 2026-12-07
+- 사용자: capture위치도착후약0.5초대기가필요하며없어서점군문제가있는듯함.
+- 확인: efg/demo.py 기존대기는0.3초였음. 일반사이클snapshot()은대기직전캐시프레임도
+  반환가능했고retry/replan에서만fresh=True였음. 따라서대기완전누락은아니나새프레임조건누락.
+- demo.py 안정화0.3→0.5초,모든실제추론용캡처snapshot(fresh=True). 불필요해진fresh_scan
+  플래그제거. 스트림은대기중에도연속처리. 이전홈완료후이미정지해서저울측정등에쓴시간은
+  기존대로차감하여총0.5초를충족;움직이지않은즉시재추론은추가0.5초없이새프레임만요청.
+- fresh는host처리완료/공유버퍼sequence가대기후증가한프레임조건이며센서노출시각보증아님.
+  Temporal filter나보정/파지/속도/삽입/설정파일변경없음. 실물점군정확도개선미측정.
+- 기존관련검사10개2.56초통과,새테스트작성/전체suite/build없음. 장비연결/구동없음.
+  outputs/capture_settle_fix_20261207/demo_before.py,changes.patch,verification.json보존.
+  다음프로그램재시작부터적용. 미커밋변경보존.
+
+그리퍼 명령 지연 및 접근·상승 속도 추가 요청 — 2026-12-07
+- 사용자: 그리퍼 명령전송지연 감소, approach/lift 속도 더 올려도 됨.
+- 최신183343 실행10회는직전회전시간수정코드적용, capture0.5초수정전.
+  이송완료10이며2회닫힘위치0.1%이므로실물파지10성공으로표현금지.
+  닫힘송신→ACK평균0.01297s,grip진입→송신0.02144s(그리퍼상태2회조회),
+  파지점도착후송신0.175~0.501s/평균0.339s. 상승계획0.128~0.442s가주요명령전대기.
+  닫힘전체0.622~1.467s는대부분실제핑거이동·접촉후안정화. 그리퍼speed100이미상한.
+- efg/gripper.py:grip이방금읽고검증한상태를_move_cmd(initial_status=s0)에전달,
+  같은호출내중복Modbus상태조회1회제거(기존약10ms). 오래된캐시재사용아님.
+  외부로봇/카메라guard,실제이동시작,재전송,정착3회,접촉유지/오류중단유지.
+- transfer_plan.py:접근전선정한joint릴리즈경로가있으면실측도착후그경로를먼저제시.
+  실제TCP에서축경로재구성→새IK/관절속도/full-native체인검사그대로. 실패하면기존Cartesian
+  대안/다른경로계속탐색,실제fault는전파. scan상태검사결과를실측검사로대체하지않음.
+  주의:183343의느린actual-plan들은scan에서continuous가선택되어있었음. 이우선순위변경으로
+  그기록의0.3s가전부없어진다고주장하면틀림. 이미joint를선정한경우의재비교만줄임.
+  전체를정지경로로강제한것아님. 초기선정의양쪽비교및continuous선정경로정책유지.
+- base.yaml 명시요청속도변경4개:approach200→250mm/s,approachacc600→900mm/s²,
+  liftacc1200→1800mm/s²,retreat150→200mm/s(별도후퇴경로만).
+  lift/travel최고1000그대로;단거리상승은가속도가관건. 기존native기각시감속그대로이며
+  실제속도/택타임단축보증없음. capture0.5초+fresh프레임,파지목표/감도1/하중/보정그대로.
+- 동시편집주의:초기backup삽입0.048. 작업중base.yaml이0.049및이전속도로다시저장됨.
+  before_speed_reapply.yaml에그상태보존후사용자0.049를유지하고요청된4속도키만재적용.
+  48/45/50mm로복원하지말것. 최종configSHA
+  d73c3518fc084b06027bea3b64ec1bfe04e62290a884814d9715f9fc871ae902.
+- 필요한검사39+13=52개통과(각0.66/0.07초),whitespace통과. 새검사는중복읽기제거,
+  실제시작재검사/경로기각시대안/실제fault전파. 전체suite/build없음.
+  review.py/json으로저장10실행분해와접촉/첫상승20구간저장IK재생,새명령관절budget유지확인.
+  새native검사/실로봇속도·C24C31해결증거아님. 첫review는동시YAML편집감지assert실패,
+  실제로속도재적용후4키만차이임을확인하여통과.
+- outputs/gripper_and_speed_fix_20261207/before,changes.patch,review.py/json,verification.json.
+  장비접속/구동/실행프로세스중단/commit/push없음. 다음프로그램재시작부터적용.
+
+모든 검출기 최종 폭의 실행 개방 여유 ×1.2 — 2026-12-07
+- 사용자 명시: 실제 로봇 적용 시 최종 width의 1.2를 모든 방법에 적용.
+- efg/postprocess.py open_width_m: FoundGrasp 예외(×1.0) 제거. refiner 이후 최종 폭도 ×1.2.
+  기존 후보 한계100mm에 실행 폭까지 자르던 것을 실측 gripper.stroke_mm=120mm 한계로 분리.
+  50→60,90→108,100→120mm. 후보 width<=100mm 필터는 그대로. gripper 없는 인식 전용
+  최소설정은 기존 max_open_m 상한 사용. 검출기 원출력/NMS/내부 보정/refiner/공유CD 변경 없음.
+- selection이 동일 open_width_m를 실제 pre-open, 바닥 외곽 검사, 실행 점군 진단,
+  mesh preview에 전달. live mesh는 기존 실측 폭 사용. 후보 선은 기존 검출기 기하 유지.
+  공유/방법고유 CD는 여전히 검출기 출력 폭에서의 검사이며 확대된 실물 접근 경로 인증 아님.
+  기존 execution_collision 진단 정책을 강제 기각으로 바꾸지 않음.
+- recording manifest의 execution_open_multiplier도 FoundGrasp 포함1.2로 정정.
+  base.yaml 설정값 변경 없이 주석/방법별 설명/guide/benchmark_protocol 갱신.
+  삽입0.049 및 속도/하중/감도/캘리브레이션 등 다른 설정값 유지(전후 YAML 동일 확인).
+- 필요한 검사30개4.63초 통과: 여섯 검출기 공통 폭·stroke 제한, 모의 그리퍼 실제 송신값
+  500/900/1000 ticks, 진단 간격 일치, manifest, 원출력 보존, 과거 목표 비교, 바닥 외곽.
+  과거 폭 계약 replay fixture는 multiplier1.0 명시하여 목표/스트로크 회귀 검사의 의미 유지.
+  기존 NumPy/transforms3d 경고2개. git diff --check 통과, 전체suite/build/장비연결/구동 없음.
+- outputs/final_width_margin_20261207/{before,changes.patch,verification.json} 보존.
+  실행 중 프로그램 재시작부터 적용. 실물 성능/C31 해결 확인으로 주장하지 않음.

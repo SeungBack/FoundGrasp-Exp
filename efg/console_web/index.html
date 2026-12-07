@@ -77,6 +77,7 @@
     #grasp-console .gc-evidence { font-size: 13px; margin-top: 6px; }
     #grasp-console .gc-review-evidence { display: flex; flex-wrap: wrap; gap: 5px 18px; padding-top: 6px; }
     #grasp-console .gc-recovery { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    #grasp-console #gc-review:not([hidden]) + .gc-recovery { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--gc-amber); }
     #grasp-console .gc-review-message { margin-top: 10px; font-size: 14px; }
     #grasp-console .gc-summary { margin: 18px 0; background: var(--gc-panel); border-top: 1px solid var(--gc-line); border-bottom: 1px solid var(--gc-line); }
     #grasp-console .gc-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding: 16px 20px; }
@@ -88,6 +89,20 @@
     #grasp-console .gc-reviewed-rate { margin: 0 20px 14px; font-size: 14px; }
     #grasp-console .gc-telemetry { padding: 11px 20px; border-top: 1px solid var(--gc-line); font-size: 14px; display: flex; flex-wrap: wrap; gap: 7px 22px; }
     #grasp-console .gc-telemetry span { white-space: nowrap; }
+    #grasp-console .gc-timing { padding: 16px 20px; margin-bottom: 18px; background: var(--gc-panel); border: 1px solid var(--gc-line); border-radius: 10px; }
+    #grasp-console .gc-timing-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; }
+    #grasp-console .gc-timing-heading h2 { display: inline; margin-right: 8px; }
+    #grasp-console .gc-timing-heading button { min-height: 36px; padding: 5px 10px; font-size: 13px; }
+    #grasp-console .gc-timing-summary { display: flex; gap: 8px 18px; flex-wrap: wrap; margin-top: 8px; font-size: 14px; font-variant-numeric: tabular-nums; }
+    #grasp-console .gc-timing-columns, #grasp-console .gc-timing-row { display: grid; grid-template-columns: minmax(100px, 1.1fr) minmax(40px, 2fr) 66px 66px; gap: 10px; align-items: center; }
+    #grasp-console .gc-timing-columns { margin-top: 12px; font-size: 12px; color: var(--gc-muted); }
+    #grasp-console .gc-timing-row { min-height: 29px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    #grasp-console .gc-timing-value, #grasp-console .gc-timing-average { text-align: right; white-space: nowrap; }
+    #grasp-console .gc-timing-average { color: var(--gc-muted); }
+    #grasp-console .gc-timing-track { height: 7px; background: var(--gc-soft); border-radius: 3px; overflow: hidden; }
+    #grasp-console .gc-timing-fill { height: 100%; background: var(--gc-blue); border-radius: 3px; }
+    #grasp-console .gc-timing-details { margin-top: 9px; font-size: 13px; color: var(--gc-muted); }
+    #grasp-console .gc-timing-detail-list { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 4px 0; font-variant-numeric: tabular-nums; }
     #grasp-console .gc-history-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 9px; }
     #grasp-console table { width: 100%; table-layout: fixed; border-collapse: collapse; background: var(--gc-panel); font-size: 15px; text-align: left; }
     #grasp-console th { padding: 8px 12px; border-bottom: 1px solid var(--gc-line); color: var(--gc-muted); font-size: 13px; font-weight: 400; }
@@ -141,6 +156,8 @@
       #grasp-console .gc-stat-number { font-size: 27px; }
       #grasp-console .gc-stat-number small { font-size: 15px; }
       #grasp-console .gc-telemetry { padding: 10px 12px; gap: 6px 16px; }
+      #grasp-console .gc-timing { padding: 14px 12px; }
+      #grasp-console .gc-timing-columns, #grasp-console .gc-timing-row { grid-template-columns: minmax(92px, 1.5fr) minmax(24px, 1fr) 54px 54px; gap: 6px; }
       #grasp-console .gc-history-heading { flex-wrap: wrap; }
       #grasp-console th, #grasp-console td { padding-left: 7px; padding-right: 7px; }
       #grasp-console table { font-size: 14px; }
@@ -181,6 +198,7 @@
     <div class="gc-actions"><button type="button" id="gc-start" class="gc-primary" disabled>1회 파지 시작</button><button type="button" id="gc-stop" disabled>이번 시도 후 정지</button><button type="button" id="gc-immediate" class="gc-danger" disabled aria-describedby="gc-stop-note">중단 요청</button></div>
     <div class="gc-status-line"><span id="gc-state" class="gc-tag" role="status">연결 중</span><p id="gc-current-title" class="gc-current-text" aria-live="polite">실행 상태를 불러오고 있습니다.</p><button type="button" id="gc-preflight" disabled>장비 확인</button></div>
     <div id="gc-equipment" class="gc-equipment" aria-label="장비 상태"></div>
+    <div id="gc-robot-warning" hidden style="margin-top: 12px"><button type="button" id="gc-acknowledge-warning" disabled>경고 14 확인·해제</button><p class="gc-caption" style="margin-top: 6px">로봇 경고를 해제하고 장비 상태를 다시 확인합니다. 자동으로 파지하지 않습니다.</p></div>
   </section>
 
   <section id="gc-attention" class="gc-attention" hidden aria-label="사용자 확인">
@@ -196,7 +214,7 @@
       <p id="gc-review-next" class="gc-caption" style="margin-top: 10px">판정을 기록해도 자동으로 재개하지 않습니다.</p>
       <button type="button" id="gc-review-cancel" style="margin-top: 10px" hidden>검토 닫기</button>
     </div>
-    <div id="gc-recovery" class="gc-recovery" hidden><div><h2>장비 상태 확인</h2><p id="gc-fault-message" class="gc-caption"></p></div><button type="button" id="gc-health-check" class="gc-primary">장비 상태 확인</button></div>
+    <div id="gc-recovery" class="gc-recovery" hidden><div><h2>실행 중단 원인</h2><p id="gc-fault-message" class="gc-caption"></p><p id="gc-fault-next" class="gc-caption"></p></div><button type="button" id="gc-health-check" class="gc-primary">장비 상태 확인</button></div>
   </section>
   <p id="gc-review-message" class="gc-review-message" role="status" hidden></p>
 
@@ -209,9 +227,19 @@
     <div class="gc-telemetry gc-mono"><span>최근 판정 무게 <strong id="gc-weight">—</strong> g</span><span>증가 <strong id="gc-delta">—</strong></span><span>기준 <strong id="gc-threshold-display">—</strong></span><span>경과 <strong id="gc-elapsed">—</strong></span><span id="gc-cycle-detail">평균 —</span></div>
   </section>
 
+  <section class="gc-timing" aria-label="단계별 시간">
+    <div class="gc-timing-heading"><div><h2>단계별 시간</h2><span id="gc-timing-trial" class="gc-caption">기록 없음</span></div><button type="button" id="gc-timing-latest" hidden>최신 시도</button></div>
+    <p class="gc-caption">촬영 시작 → 놓기 완료 · 초기화·사후 판정 제외</p>
+    <div class="gc-timing-summary"><span id="gc-timing-total">합계 —</span><span id="gc-timing-mean" class="gc-muted">완료 기록 평균 —</span></div>
+    <div id="gc-timing-columns" class="gc-timing-columns" hidden><span>단계</span><span></span><span class="gc-timing-value">선택 시도</span><span class="gc-timing-average">평균</span></div>
+    <div id="gc-timing-rows"></div>
+    <p id="gc-timing-empty" class="gc-caption" style="margin-top: 10px">완료된 단계부터 시간이 표시됩니다.</p>
+    <details id="gc-timing-details" class="gc-timing-details" hidden><summary>병행 작업·추가 시간</summary><p>주요 단계와 겹치거나 범위 밖인 시간입니다. 위 합계에 더하지 않습니다.</p><div id="gc-timing-detail-list" class="gc-timing-detail-list"></div></details>
+  </section>
+
   <section class="gc-history" aria-label="최근 시도">
     <div class="gc-history-heading"><h2>최근 시도 <span id="gc-trial-count" class="gc-caption"></span></h2><button type="button" id="gc-export" disabled>기록 내보내기</button></div>
-    <table><thead><tr><th scope="col">시도</th><th scope="col">판정</th><th scope="col">증가(g)</th><th scope="col">시간</th></tr></thead><tbody id="gc-trials"><tr><td colspan="4" class="gc-empty">실행 기록이 없습니다.</td></tr></tbody></table>
+    <table><thead><tr><th scope="col">시도</th><th scope="col">판정</th><th scope="col">증가(g)</th><th scope="col" title="시도 시작부터 최종 판정까지">판정까지</th></tr></thead><tbody id="gc-trials"><tr><td colspan="4" class="gc-empty">실행 기록이 없습니다.</td></tr></tbody></table>
     <div id="gc-trial-detail" class="gc-trial-detail" hidden></div>
   </section>
 
@@ -237,10 +265,11 @@
   const finite = value => typeof value === 'number' && Number.isFinite(value);
   const number = value => finite(value) ? Number(value.toFixed(1)).toString() : '—';
   const duration = value => finite(value) ? Math.floor(value / 60).toString().padStart(2, '0') + ':' + Math.floor(value % 60).toString().padStart(2, '0') : '—';
-  const state = { payload: null, online: false, selectedRun: '', selectedTrial: null, reviewId: null, formKey: null, configKey: null, pendingCommand: false, requestSequence: 0, modelKey: '', polling: false };
+  const state = { payload: null, online: false, selectedRun: '', selectedTrial: null, reviewId: null, formKey: null, configKey: null, pendingCommand: false, requestSequence: 0, modelKey: '', polling: false, loadingRun: false, logSequence: 0, loadingLog: false };
   const run = () => state.payload?.run ?? null;
   const trials = () => Array.isArray(run()?.trials) ? run().trials : [];
-  const activeMotion = () => ['starting', 'running', 'stopping'].includes(run()?.status);
+  const recovering = () => run()?.recovering === true && state.payload?.busy === true;
+  const activeMotion = () => ['starting', 'running', 'stopping'].includes(run()?.status) || recovering();
   const busy = () => state.payload?.busy === true || activeMotion();
   const historical = () => Boolean(state.selectedRun);
   const pending = () => run()?.pending_review_trial_ids ?? [];
@@ -249,14 +278,26 @@
   const reviewable = trial => trial?.executed === true && ['success', 'failure', 'unresolved'].includes(trial.status);
   const latestReview = trial => Array.isArray(trial.reviews) ? trial.reviews.at(-1) : null;
   const effective = trial => { const review = latestReview(trial); return reviewable(trial) && review ? (review.decision === 'defer' ? 'unresolved' : review.decision) : trial.status; };
-  const names = { success:'성공', failure:'실패', unresolved:'미확정', pending:'판정 중', nonexecuted:'미실행', nocandidate:'후보 없음', planning_failed:'계획 실패', inference:'추론 완료' };
+  const names = { success:'성공', failure:'실패', unresolved:'미확정', unmeasured:'도착 미측정', pending:'판정 중', nonexecuted:'미실행', nocandidate:'후보 없음', planning_failed:'계획 실패', inference:'추론 완료' };
   const reviewNames = { success:'도착함 · 성공', failure:'도착 안 함 · 실패', defer:'판단 불가 · 보류' };
   const phases = { initialization:'장비·모델 준비', initializing:'장비·모델 준비', capture:'RGB-D 촬영', infer:'파지 후보 추론·선정', inference:'파지 후보 추론·선정', approach:'파지 자세로 접근', close:'그리퍼 닫기', transfer:'목적지로 이송', post:'도착 판정', weighing:'도착 판정', planning:'경로 계획', release:'물체 놓기', stopping:'정지 요청 처리', stopped:'실행 종료', ready:'실행 준비됨' };
-  const reasons = {single_attempt_complete:'1회 파지를 마쳤습니다.', inference_complete:'추론을 마쳤습니다.', completed:'실행을 마쳤습니다.', max_attempts:'최대 시도 수에 도달했습니다.', max_consecutive_failures:'연속 실패 한도에 도달했습니다.', max_no_candidates:'연속 후보·경로 없음 한도에 도달했습니다.', review_required:'도착 여부를 확인해 주세요.', failure_review_required:'실패 판정을 확인해 주세요.', stop_after_attempt:'이번 시도를 마치고 정지했습니다.', abort_requested:'중단 요청으로 실행을 마쳤습니다.', parent_lost:'운영 서버 연결 종료로 정지했습니다.', increase_detected:'무게 증가가 기준 이상인 보고에서 도착을 감지했습니다.', below_detection_threshold:'무게 증가가 감지 기준에 미달했습니다.', no_detection_candidate:'파지 후보가 없습니다.', no_feasible_plan:'실행 가능한 경로를 찾지 못했습니다.', preview_complete:'추론을 완료했습니다. 로봇은 움직이지 않았습니다.', post_measurement_error:'사후 무게를 읽지 못했습니다.', unit_or_resolution_changed:'저울 단위 또는 해상도가 변경되어 판정을 보류했습니다.'};
+  const reasons = {single_attempt_complete:'1회 파지를 마쳤습니다.', inference_complete:'추론을 마쳤습니다.', completed:'실행을 마쳤습니다.', max_attempts:'최대 시도 수에 도달했습니다.', max_consecutive_failures:'연속 실패 한도에 도달했습니다.', max_no_candidates:'연속 후보·경로 없음 한도에 도달했습니다.', review_required:'도착 여부를 확인해 주세요.', failure_review_required:'실패 판정을 확인해 주세요.', stop_after_attempt:'이번 시도를 마치고 정지했습니다.', abort_requested:'중단 요청으로 실행을 마쳤습니다.', user_stop:'사용자 요청으로 실행을 마쳤습니다.', parent_lost:'운영 서버 연결 종료로 정지했습니다.', increase_detected:'무게 증가가 기준 이상인 보고에서 도착을 감지했습니다.', below_detection_threshold:'무게 증가가 감지 기준에 미달했습니다.', threshold_ambiguous:'무게 변화가 감지 기준 부근이라 도착 여부를 확인해야 합니다.', negative_weight_change:'무게가 감소하여 도착 여부를 확인해야 합니다.', no_detection_candidate:'파지 후보가 없습니다.', no_feasible_plan:'실행 가능한 경로를 찾지 못했습니다.', preview_complete:'추론을 완료했습니다. 로봇은 움직이지 않았습니다.', post_measurement_error:'사후 무게를 읽지 못했습니다.', unit_or_resolution_changed:'저울 단위 또는 해상도가 변경되어 판정을 보류했습니다.'};
   const explain = value => reasons[value] ?? value ?? '';
   const statusNames = { starting:'준비 중', running:'실행 중', stopping:'정지 중', stopped:'정지', faulted:'확인 필요', interrupted:'실행 중단' };
   const configIds = ['gc-model', 'gc-mode', 'gc-threshold', 'gc-confirm-failures', 'gc-scenario', 'gc-max-attempts', 'gc-max-failures', 'gc-max-no-candidates'];
+  const renderedHTML = new Map();
+  function updateHTML(id, html) {
+    if (renderedHTML.get(id) !== html) { $(id).innerHTML = html; renderedHTML.set(id, html); }
+  }
   function showError(message) { $('gc-command-error').textContent = message; $('gc-command-error').hidden = !message; }
+  function clearLog() { ++state.logSequence; state.loadingLog = false; $('gc-process-log').hidden = true; }
+  function receiveState(payload) {
+    if (run()?.run_id !== payload.run?.run_id) {
+      state.selectedTrial = null; state.reviewId = null; state.formKey = null;
+      $('gc-review-message').hidden = true; clearLog();
+    }
+    state.payload = payload; state.online = true; state.loadingRun = false;
+  }
   function fillConfig(config) {
     if (!config) return;
     $('gc-model').value = config.model ?? '';
@@ -296,24 +337,24 @@
       state.modelKey = modelKey;
     }
     const key = historical() ? `saved:${state.selectedRun}` : `current:${run()?.run_id ?? 'new'}`;
-    if (key !== state.configKey) { fillConfig(run()?.config ?? state.payload?.defaults); state.configKey = key; }
-    const lock = !state.online || state.pendingCommand || busy() || historical() || pending().length > 0 || Boolean(run()?.fault) || state.reviewId !== null;
+    if (!state.loadingRun && key !== state.configKey) { fillConfig(run()?.config ?? state.payload?.defaults); state.configKey = key; }
+    const lock = !state.online || state.pendingCommand || state.loadingRun || busy() || historical() || pending().length > 0 || Boolean(run()?.fault) || state.reviewId !== null;
     configIds.forEach(id => { $(id).disabled = lock; });
     $('gc-scenario-field').hidden = state.payload?.backend !== 'simulated';
     const mode = root.querySelector('input[name="gc-mode"]:checked')?.value ?? 'once';
     $('gc-start').textContent = {inference:'추론 실행', once:'1회 파지 시작', continuous:'연속 파지 시작'}[mode];
     $('gc-start').disabled = lock;
-    $('gc-stop').disabled = !state.online || state.pendingCommand || historical() || !['starting', 'running'].includes(run()?.status);
-    $('gc-immediate').disabled = !state.online || state.pendingCommand || historical() || !activeMotion();
+    $('gc-stop').disabled = !state.online || state.pendingCommand || state.loadingRun || historical() || !['starting', 'running'].includes(run()?.status);
+    $('gc-immediate').disabled = !state.online || state.pendingCommand || state.loadingRun || historical() || !activeMotion();
     $('gc-preflight').hidden = historical() || Boolean(run()?.fault) || pending().length > 0;
-    $('gc-preflight').disabled = !state.online || state.pendingCommand || busy() || state.reviewId !== null;
+    $('gc-preflight').disabled = !state.online || state.pendingCommand || state.loadingRun || busy() || state.reviewId !== null;
     const config = run()?.config ?? state.payload?.defaults ?? {};
     const summary = [['모델', config.model], ['시작', run()?.started_at], ['종료 사유', explain(run()?.reason)], ['설정 파일', config.config_path ?? state.payload?.config_path], ['기록 위치', run()?.output_dir]];
     $('gc-config-summary').innerHTML = summary.filter(([, value]) => value !== undefined && value !== null && value !== '').map(([label, value]) => `<span>${escape(label)}</span><span>${escape(value)}</span>`).join('');
   }
   function renderReview() {
     if (state.reviewId !== null && !reviewable(trialById(state.reviewId))) state.reviewId = null;
-    if (!historical() && state.reviewId === null) {
+    if (!state.loadingRun && !historical() && state.reviewId === null) {
       const id = pending().find(id => reviewable(trialById(id)));
       if (id !== undefined) state.reviewId = id;
     }
@@ -322,33 +363,35 @@
     if (key !== state.formKey) { $('gc-review-form').reset(); state.formKey = key; }
     $('gc-review').hidden = !trial;
     const fault = run()?.fault;
-    $('gc-recovery').hidden = !fault || Boolean(trial) || historical();
+    $('gc-recovery').hidden = !fault || historical();
     $('gc-attention').hidden = !trial && $('gc-recovery').hidden;
     if (trial) {
       $('gc-review-title').textContent = `시도 ${trial.id} · ${latestReview(trial) ? '판정 다시 확인' : '도착 여부 확인'}`;
       $('gc-review-evidence-reason').textContent = `자동 판정: ${names[trial.status] ?? trial.status}. ${explain(trial.reason)}`;
       $('gc-review-evidence').innerHTML = [['이전', trial.baseline], ['이후', trial.postWeight], ['증가', trial.delta], ['기준', trial.threshold]].map(([label, value]) => `<span>${label} ${number(value)} g</span>`).join('');
-      const locked = !state.online || state.pendingCommand || busy();
+      const locked = !state.online || state.pendingCommand || state.loadingRun || busy();
       $('gc-review-choice').disabled = locked; $('gc-review-reason').disabled = locked; $('gc-review-save').disabled = locked;
-      $('gc-review-next').textContent = busy() ? '실행기가 현재 동작을 마친 뒤 판정을 기록할 수 있습니다.' : '자동 판정은 보존합니다. 기록 후에도 자동으로 재개하지 않습니다.';
+      $('gc-review-next').textContent = busy() ? '실행기가 현재 동작을 마친 뒤 판정을 기록할 수 있습니다.' : fault ? '중단된 시도의 도착 여부를 기록합니다. 이 답변은 장비 오류를 해제하지 않습니다.' : '자동 판정은 보존합니다. 기록 후에도 자동으로 재개하지 않습니다.';
       $('gc-review-cancel').hidden = !historical() && pending().some(id => sameId(id, trial.id));
       $('gc-review-cancel').disabled = state.pendingCommand;
     }
     $('gc-fault-message').textContent = typeof fault === 'string' ? fault : fault?.message ?? fault?.code ?? '';
-    $('gc-health-check').disabled = !state.online || state.pendingCommand || busy() || pending().length > 0;
+    $('gc-fault-next').textContent = pending().length > 0 ? '실행 중 발생한 오류가 남아 있습니다. 도착 판정을 기록한 다음 장비 상태를 확인하세요.' : '도착 판정과 별도로 중단 원인 확인이 필요합니다. 장비 상태 확인은 오류를 조회하며, 로봇을 움직이거나 오류를 해제하지 않습니다.';
+    $('gc-health-check').disabled = !state.online || state.pendingCommand || state.loadingRun || busy() || pending().length > 0;
   }
   function renderMetrics() {
     const executed = trials().filter(trial => trial.executed === true);
     const successes = executed.filter(trial => trial.status === 'success').length;
     const failures = executed.filter(trial => trial.status === 'failure').length;
     const unknown = executed.filter(trial => trial.status === 'unresolved').length;
-    const waiting = executed.filter(trial => !['success', 'failure', 'unresolved'].includes(trial.status)).length;
+    const unmeasured = executed.filter(trial => trial.status === 'unmeasured').length;
+    const waiting = executed.filter(trial => !['success', 'failure', 'unresolved', 'unmeasured'].includes(trial.status)).length;
     const executionUnknown = trials().filter(trial => trial.executed === null).length;
     const confirmed = successes + failures;
     $('gc-executed').innerHTML = executed.length + '<small>회</small>';
-    $('gc-rate').innerHTML = executionUnknown ? `실행 미확정<small>${executionUnknown}회</small>` : unknown ? `미확정<small>${unknown}회</small>` : waiting ? `판정 중<small>${waiting}회</small>` : executed.length ? number(successes / executed.length * 100) + '<small>%</small>' : '—';
+    $('gc-rate').innerHTML = executionUnknown ? `실행 미확정<small>${executionUnknown}회</small>` : unmeasured ? `미측정<small>${unmeasured}회</small>` : unknown ? `미확정<small>${unknown}회</small>` : waiting ? `판정 중<small>${waiting}회</small>` : executed.length ? number(successes / executed.length * 100) + '<small>%</small>' : '—';
     $('gc-rate-detail').textContent = executed.length || executionUnknown ? `자동 확정 ${successes} / ${confirmed}${unknown || waiting ? (confirmed ? ` · ${number(successes / confirmed * 100)}%` : '') : ''}` : '실행한 파지가 없습니다.';
-    $('gc-count-detail').textContent = `성공 ${successes} · 실패 ${failures}${unknown ? ` · 미확정 ${unknown}` : ''}${waiting ? ` · 판정 중 ${waiting}` : ''}${executionUnknown ? ` · 실행 여부 미확정 ${executionUnknown}` : ''}`;
+    $('gc-count-detail').textContent = `성공 ${successes} · 실패 ${failures}${unmeasured ? ` · 도착 미측정 ${unmeasured}` : ''}${unknown ? ` · 미확정 ${unknown}` : ''}${waiting ? ` · 판정 중 ${waiting}` : ''}${executionUnknown ? ` · 실행 여부 미확정 ${executionUnknown}` : ''}`;
     const reviewed = executed.filter(latestReview);
     const effectiveSuccesses = executed.filter(trial => effective(trial) === 'success').length;
     const effectiveUnknown = executed.filter(trial => !['success', 'failure'].includes(effective(trial))).length;
@@ -362,21 +405,55 @@
     $('gc-threshold-display').textContent = finite(threshold) ? `≥ ${number(threshold)} g` : '—';
     $('gc-elapsed').textContent = duration(run()?.elapsed_seconds);
     const completed = executed.filter(trial => finite(trial.duration));
-    $('gc-cycle-detail').textContent = `평균 ${completed.length ? number(completed.reduce((sum, trial) => sum + trial.duration, 0) / completed.length) + 's' : '—'}`;
+    $('gc-cycle-detail').textContent = `판정까지 평균 ${completed.length ? number(completed.reduce((sum, trial) => sum + trial.duration, 0) / completed.length) + 's' : '—'}`;
+  }
+  function renderTiming() {
+    const current = trialById(state.selectedTrial) ?? trials().at(-1);
+    const timed = trial => trial?.timing_scope === 'scan_to_release';
+    const entries = values => Object.entries(values && typeof values === 'object' && !Array.isArray(values) ? values : {}).filter(([, value]) => finite(value) && value >= 0);
+    const seconds = value => finite(value) && value >= 0 ? `${value.toFixed(2)} s` : '—';
+    const selected = timed(current) ? entries(current.timing) : [];
+    const completed = trials().filter(trial => timed(trial) && trial.timing_complete === true && finite(trial.timing_total_s) && trial.timing_total_s >= 0 && entries(trial.timing).length);
+    const averages = new Map();
+    completed.forEach(trial => entries(trial.timing).forEach(([label, value]) => {
+      const item = averages.get(label) ?? {sum: 0, count: 0};
+      item.sum += value; item.count += 1; averages.set(label, item);
+    }));
+    const values = new Map(selected);
+    const labels = [...new Set([...selected.map(([label]) => label), ...averages.keys()])];
+    const max = Math.max(0, ...selected.map(([, value]) => value), ...[...averages.values()].map(item => item.sum / item.count));
+    const measuring = current?.status === 'pending' && current === trials().at(-1) && activeMotion() && !historical();
+    const status = !timed(current) ? '단계 기록 없음' : current.timing_complete === true ? '측정 완료' : measuring ? '측정 중' : '부분 기록';
+    $('gc-timing-trial').textContent = current ? `시도 ${current.id} · ${status}` : '기록 없음';
+    $('gc-timing-latest').hidden = state.selectedTrial === null;
+    $('gc-timing-total').textContent = `${timed(current) && current.timing_complete !== true ? '현재까지' : '합계'} ${seconds(timed(current) ? current.timing_total_s : null)}`;
+    $('gc-timing-mean').textContent = `완료 기록 평균 ${completed.length ? `${seconds(completed.reduce((sum, trial) => sum + trial.timing_total_s, 0) / completed.length)} · ${completed.length}회` : '—'}`;
+    $('gc-timing-columns').hidden = labels.length === 0;
+    $('gc-timing-empty').hidden = selected.length > 0;
+    $('gc-timing-empty').textContent = current && !timed(current) ? '이 기록에는 비교 가능한 단계별 시간이 없습니다.' : '완료된 단계부터 시간이 표시됩니다.';
+    updateHTML('gc-timing-rows', labels.map(label => {
+      const value = values.get(label), mean = averages.get(label);
+      const average = mean ? mean.sum / mean.count : null;
+      return `<div class="gc-timing-row" data-stage="${escape(label)}"><span>${escape(label)}</span><div class="gc-timing-track" aria-hidden="true"><div class="gc-timing-fill" style="width:${finite(value) && max > 0 ? value / max * 100 : 0}%"></div></div><span class="gc-timing-value">${seconds(value)}</span><span class="gc-timing-average" title="${mean ? `이 단계가 기록된 완료 시도 ${mean.count}회` : '완료 기록 없음'}">${seconds(average)}</span></div>`;
+    }).join(''));
+    const details = timed(current) ? entries(current.timing_details) : [];
+    $('gc-timing-details').hidden = details.length === 0;
+    updateHTML('gc-timing-detail-list', details.map(([label, value]) => `<span>${escape(label)} ${seconds(value)}</span>`).join(''));
   }
   function renderTrials() {
     $('gc-trial-count').textContent = trials().length > 10 ? `전체 ${trials().length}회 중 최근 10회` : '';
-    $('gc-trials').innerHTML = trials().length ? trials().slice(-10).reverse().map(trial => {
+    const rows = trials().length ? trials().slice(-10).reverse().map(trial => {
       const review = latestReview(trial); const result = effective(trial);
       const label = trial.executed === null ? '실행 여부 미확정' : names[result] ?? result;
       const tone = result === 'success' ? 'good' : ['failure', 'unresolved'].includes(result) ? 'pending' : '';
       return `<tr data-trial-id="${escape(trial.id)}" data-selected="${sameId(state.selectedTrial, trial.id)}"><td><button type="button" class="gc-trial-button" data-trial-id="${escape(trial.id)}" aria-label="시도 ${escape(trial.id)} 상세">${escape(trial.id)}</button></td><td><span class="gc-tag" data-tone="${tone}">${escape(label)}</span>${review ? `<span class="gc-manual-source">${review.decision === 'defer' ? '사용자 보류' : '사용자 확인'}</span>` : ''}</td><td>${number(trial.delta)}</td><td>${finite(trial.duration) ? number(trial.duration) + 's' : '—'}</td></tr>`;
     }).join('') : '<tr><td colspan="4" class="gc-empty">실행 기록이 없습니다.</td></tr>';
+    updateHTML('gc-trials', rows);
     const selected = trialById(state.selectedTrial);
     $('gc-trial-detail').hidden = !selected;
     if (selected) {
-      const canReview = reviewable(selected) && !busy() && state.reviewId === null;
-      $('gc-trial-detail').innerHTML = `<p><strong>시도 ${escape(selected.id)}</strong> · 자동 판정 ${escape(names[selected.status] ?? selected.status)} · ${selected.executed === true ? '실행 확인' : selected.executed === false ? '미실행' : '실행 여부 미확정'}</p><p>${escape(explain(selected.reason))}</p>${selected.timing ? `<p class="gc-caption">시간: ${escape(Object.entries(selected.timing).map(([key, value]) => `${key} ${number(value)}s`).join(' · '))}</p>` : ''}${selected.executed === null ? '<p>실행 여부가 확인되지 않아 사용자 도착 판정만으로 분모에 추가하지 않습니다.</p>' : ''}${(selected.reviews ?? []).length ? `<div class="gc-review-history">${selected.reviews.map(review => `<p>${escape(reviewNames[review.decision] ?? review.decision)} · ${escape(review.reason)}<br><span class="gc-caption">${escape(review.reviewed_at ?? review.timestamp ?? '')}</span></p>`).join('')}</div>` : ''}${canReview ? `<button type="button" id="gc-review-reopen" style="margin-top: 10px" ${!state.online || state.pendingCommand ? 'disabled' : ''}>${latestReview(selected) ? '판정 다시 확인' : '판정 검토'}</button>` : ''}`;
+      const canReview = reviewable(selected) && !state.loadingRun && !busy() && state.reviewId === null;
+      updateHTML('gc-trial-detail', `<p><strong>시도 ${escape(selected.id)}</strong> · 자동 판정 ${escape(names[selected.status] ?? selected.status)} · ${selected.executed === true ? '실행 확인' : selected.executed === false ? '미실행' : '실행 여부 미확정'}</p><p>${escape(explain(selected.reason))}</p>${selected.executed === null ? '<p>실행 여부가 확인되지 않아 사용자 도착 판정만으로 분모에 추가하지 않습니다.</p>' : ''}${(selected.reviews ?? []).length ? `<div class="gc-review-history">${selected.reviews.map(review => `<p>${escape(reviewNames[review.decision] ?? review.decision)} · ${escape(review.reason)}<br><span class="gc-caption">${escape(review.reviewed_at ?? review.timestamp ?? '')}</span></p>`).join('')}</div>` : ''}${canReview ? `<button type="button" id="gc-review-reopen" style="margin-top: 10px" ${!state.online || state.pendingCommand ? 'disabled' : ''}>${latestReview(selected) ? '판정 다시 확인' : '판정 검토'}</button>` : ''}`);
     }
   }
   function render() {
@@ -389,23 +466,29 @@
     const options = '<option value="">현재 실행</option>' + runs.filter(item => item.run_id !== payload.active_run_id).map(item => `<option value="${escape(item.run_id)}">${escape(item.started_at ?? item.run_id)} · ${escape(item.model ?? '')} · ${escape(statusNames[item.status] ?? item.status)}</option>`).join('');
     if ($('gc-run-select').innerHTML !== options) { $('gc-run-select').innerHTML = options; }
     $('gc-run-select').value = state.selectedRun;
-    $('gc-run-select').disabled = !state.online || state.pendingCommand;
+    $('gc-run-select').disabled = !state.online || state.pendingCommand || state.loadingRun;
     $('gc-current').hidden = !historical();
+    $('gc-current').disabled = !state.online || state.pendingCommand || state.loadingRun;
     $('gc-run-id').textContent = run()?.run_id ?? '기록 없음';
-    renderReview(); renderConfig(); renderMetrics(); renderTrials();
+    renderReview(); renderConfig(); renderMetrics(); renderTrials(); renderTiming();
     const needReview = pending().length > 0 || state.reviewId !== null;
-    $('gc-state').textContent = !state.online ? '연결 끊김' : historical() ? '이전 기록' : payload.checking_equipment ? '장비 확인 중' : needReview ? '사용자 확인' : statusNames[run()?.status] ?? '대기';
+    const reviewedStop = !needReview && [run()?.reason, run()?.message].some(value => ['review_required', 'failure_review_required'].includes(value));
+    $('gc-state').textContent = !state.online ? '연결 끊김' : state.loadingRun ? '불러오는 중' : historical() ? '이전 기록' : recovering() ? '정지 확인 중' : payload.checking_equipment ? '장비 확인 중' : needReview ? '사용자 확인' : statusNames[run()?.status] ?? '대기';
     $('gc-state').dataset.tone = !state.online || run()?.fault ? 'error' : needReview ? 'pending' : busy() ? 'active' : '';
-    $('gc-current-title').textContent = historical() ? '저장된 기록입니다. 판정 검토가 가능하며, 실행 조작은 현재 실행에서 합니다.' : !state.online ? '연결 복구 후 실행 상태를 다시 확인합니다.' : state.pendingCommand ? '요청 처리 중…' : payload.checking_equipment ? '움직임 없이 장비 연결과 상태를 확인하고 있습니다.' : needReview ? '아래에서 도착 여부를 확인하세요.' : (run()?.message === run()?.phase ? phases[run()?.phase] : explain(run()?.message)) || phases[run()?.phase] || explain(run()?.reason) || (busy() ? '실행 중' : '설정을 확인하고 새 실행을 시작하세요.');
+    $('gc-current-title').textContent = !state.online ? '연결 복구 후 실행 상태를 다시 확인합니다.' : state.loadingRun ? '선택한 실행 기록을 불러오고 있습니다.' : historical() ? '저장된 기록입니다. 판정 검토가 가능하며, 실행 조작은 현재 실행에서 합니다.' : state.pendingCommand ? '요청 처리 중…' : recovering() ? '이전 실행 종료를 기다리고 있습니다. 필요하면 중단 요청을 누르세요.' : payload.checking_equipment ? '움직임 없이 장비 연결과 상태를 확인하고 있습니다.' : run()?.fault ? (needReview ? '실행 오류로 중단되었습니다. 중단 원인과 도착 여부를 함께 확인하세요.' : '실행 중 발생한 오류가 남아 있습니다. 아래 중단 원인과 장비 상태를 확인하세요.') : needReview ? '아래에서 도착 여부를 확인하세요.' : reviewedStop ? '판정을 기록했습니다. 설정을 확인하고 새 실행을 시작하세요.' : (run()?.message === run()?.phase ? phases[run()?.phase] : explain(run()?.message)) || phases[run()?.phase] || explain(run()?.reason) || (busy() ? '실행 중' : '설정을 확인하고 새 실행을 시작하세요.');
     const equipment = run()?.equipment ?? payload.equipment ?? {};
     const equipmentNames = {robot:'로봇', gripper:'그리퍼', camera:'카메라', scale:'저울', model:'모델', detector:'모델'};
-    const equipmentStatuses = {ready:'준비됨', connected:'연결됨', connecting:'연결 중', disconnected:'연결 끊김', error:'오류', unknown:'미확인', checking:'확인 중', simulated:'시뮬레이션', not_checked:'미확인', unchecked:'미확인', checked:'확인됨', unused:'미사용'};
-    $('gc-equipment').innerHTML = Object.entries(equipment).map(([key, device]) => `<span title="${escape(device.message ?? '')}">${escape(equipmentNames[key] ?? key)} <strong>${escape(equipmentStatuses[device.status] ?? device.status ?? '미확인')}</strong>${device.message && ['error', 'disconnected'].includes(device.status) ? ` · ${escape(device.message)}` : ''}</span>`).join('');
+    const equipmentStatuses = {ready:'준비됨', connected:'연결됨', connecting:'연결 중', released:'대기', disconnected:'연결 끊김', error:'오류', warning:'경고', unknown:'미확인', checking:'확인 중', simulated:'시뮬레이션', not_checked:'미확인', unchecked:'미확인', checked:'확인됨', unused:'미사용'};
+    $('gc-equipment').innerHTML = Object.entries(equipment).map(([key, device]) => `<span title="${escape(device.message ?? '')}">${escape(equipmentNames[key] ?? key)} <strong>${escape(equipmentStatuses[device.status] ?? device.status ?? '미확인')}</strong>${device.message && ['error', 'warning', 'disconnected'].includes(device.status) ? ` · ${escape(device.message)}` : ''}</span>`).join('');
+    const robot = equipment.robot;
+    const acknowledgeable = robot?.status === 'warning' && robot.warn_code === 14 && robot.error_code === 0;
+    $('gc-robot-warning').hidden = !acknowledgeable;
+    $('gc-acknowledge-warning').disabled = !acknowledgeable || !state.online || state.pendingCommand || state.loadingRun || busy() || payload.checking_equipment || run()?.recovering === true || needReview || historical();
     const events = run()?.events ?? [];
     $('gc-log-count').textContent = events.length;
     $('gc-events').innerHTML = events.slice(-20).reverse().map(event => `<div class="gc-log-item"><time>${escape(typeof event.time === 'string' ? event.time.slice(11, 19) || event.time : event.seq ?? '')}</time><span>${escape(event.message ?? event.type)}${event.data ? ' · ' + escape(JSON.stringify(event.data)) : ''}</span></div>`).join('') || '<p class="gc-caption">기록된 이벤트가 없습니다.</p>';
-    $('gc-export').disabled = !state.online || !run();
-    $('gc-log-load').disabled = !state.online || !run();
+    $('gc-export').disabled = !state.online || state.loadingRun || !run();
+    $('gc-log-load').disabled = !state.online || state.loadingRun || state.loadingLog || !run();
     $('gc-storage').textContent = run()?.output_dir ? `자동 저장: ${run().output_dir}` : '실행 기록은 서버에 자동 저장됩니다. 페이지를 다시 열어도 자동으로 실행하지 않습니다.';
   }
   async function fetchState() {
@@ -417,7 +500,7 @@
       if (!response.ok) throw new Error(`서버 응답 ${response.status}`);
       const payload = await response.json();
       if (sequence !== state.requestSequence) return;
-      state.payload = payload; state.online = true; render();
+      receiveState(payload); render();
     } catch (error) {
       if (sequence !== state.requestSequence) return;
       state.online = false;
@@ -426,13 +509,13 @@
     } finally { state.polling = false; }
   }
   async function command(action, fields = {}) {
-    if (!state.online || state.pendingCommand || (historical() && action !== 'review')) return false;
+    if (!state.online || state.pendingCommand || state.loadingRun || (historical() && action !== 'review')) return false;
     state.pendingCommand = true; ++state.requestSequence; showError(''); render();
     try {
       const response = await fetch('/api/command', {method:'POST', headers:{'Content-Type':'application/json', 'X-Console-Token':state.payload.token}, body:JSON.stringify({command_id:crypto.randomUUID(), action, ...(run() ? {run_id:run().run_id} : {}), ...fields}), signal:AbortSignal.timeout(30000)});
       const result = await response.json();
       if (!response.ok || !result.ok) throw new Error(result.error ?? `요청 실패 (${response.status})`);
-      if (result.state) { state.payload = result.state; state.online = true; }
+      if (result.state) receiveState(result.state);
       return true;
     } catch (error) {
       showError(error.name === 'TimeoutError' || error.name === 'TypeError' ? '요청 응답을 확인하지 못했습니다. 실행 상태를 다시 조회합니다. 같은 실행을 다시 시작하기 전에 상태를 확인하세요.' : error.message);
@@ -444,12 +527,24 @@
   $('gc-immediate').addEventListener('click', () => command('abort'));
   $('gc-health-check').addEventListener('click', () => command('check_equipment'));
   $('gc-preflight').addEventListener('click', () => { try { command('check_equipment', {config:readConfig()}); } catch (error) { showError(error.message); } });
+  $('gc-acknowledge-warning').addEventListener('click', () => {
+    if ($('gc-acknowledge-warning').disabled) return;
+    try { command('acknowledge_robot_warning', run()?.fault ? {} : {config:readConfig()}); }
+    catch (error) { showError(error.message); }
+  });
   $('gc-mode').addEventListener('change', renderConfig);
   $('gc-rerun').addEventListener('click', () => { $('gc-rerun-note').hidden = !$('gc-rerun-note').hidden; $('gc-rerun').setAttribute('aria-expanded', String(!$('gc-rerun-note').hidden)); });
-  async function selectRun(id) { state.selectedRun = id; state.selectedTrial = null; state.reviewId = null; state.formKey = null; state.configKey = null; $('gc-process-log').hidden = true; $('gc-review-message').hidden = true; showError(''); ++state.requestSequence; await fetchState(); }
+  async function selectRun(id) {
+    if (state.pendingCommand || state.loadingRun) return;
+    state.selectedRun = id; state.loadingRun = true; state.selectedTrial = null;
+    state.reviewId = null; state.formKey = null; state.configKey = null;
+    clearLog(); $('gc-review-message').hidden = true; showError('');
+    ++state.requestSequence; render(); await fetchState();
+  }
   $('gc-run-select').addEventListener('change', event => selectRun(event.target.value));
   $('gc-current').addEventListener('click', () => selectRun(''));
-  $('gc-trials').addEventListener('click', event => { const target = event.target.closest('[data-trial-id]'); if (target) { state.selectedTrial = target.dataset.trialId; renderTrials(); } });
+  $('gc-trials').addEventListener('click', event => { const target = event.target.closest('[data-trial-id]'); if (target) { state.selectedTrial = target.dataset.trialId; renderTrials(); renderTiming(); } });
+  $('gc-timing-latest').addEventListener('click', () => { state.selectedTrial = null; renderTrials(); renderTiming(); });
   $('gc-trial-detail').addEventListener('click', event => { if (event.target.closest('#gc-review-reopen')) { state.reviewId = state.selectedTrial; render(); $('gc-attention').scrollIntoView({behavior:'smooth', block:'nearest'}); } });
   $('gc-review-cancel').addEventListener('click', () => { state.reviewId = null; render(); });
   $('gc-review-form').addEventListener('submit', async event => {
@@ -466,9 +561,17 @@
   });
   $('gc-export').addEventListener('click', () => { if (run()) window.location.assign('/api/export?run_id=' + encodeURIComponent(run().run_id)); });
   $('gc-log-load').addEventListener('click', async () => {
-    if (!run()) return;
-    try { const response = await fetch('/api/log?run_id=' + encodeURIComponent(run().run_id), {cache:'no-store'}); const result = await response.json(); if (!response.ok) throw new Error(result.error ?? '로그 조회 실패'); $('gc-process-log').textContent = result.text || '실행 로그가 없습니다.'; $('gc-process-log').hidden = false; }
-    catch (error) { showError(error.message); }
+    if (!run() || state.loadingRun || state.loadingLog) return;
+    const runId = run().run_id, sequence = ++state.logSequence;
+    state.loadingLog = true; render();
+    try {
+      const response = await fetch('/api/log?run_id=' + encodeURIComponent(runId), {cache:'no-store', signal:AbortSignal.timeout(5000)});
+      const result = await response.json();
+      if (sequence !== state.logSequence || run()?.run_id !== runId) return;
+      if (!response.ok) throw new Error(result.error ?? '로그 조회 실패');
+      $('gc-process-log').textContent = result.text || '실행 로그가 없습니다.'; $('gc-process-log').hidden = false;
+    } catch (error) { if (sequence === state.logSequence) showError(error.message); }
+    finally { if (sequence === state.logSequence) { state.loadingLog = false; render(); } }
   });
   fetchState();
   setInterval(fetchState, 750);

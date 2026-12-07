@@ -12,10 +12,47 @@ from efg.motion_command import PlanRejected
 from efg.paths import import_grasp_group
 from efg.delivery import DeliveryPilot
 from efg.scale import ScaleTimeout, StabilityTracker, decode_report
+from efg.transfer_plan import transfer_commands
+
+
+@pytest.mark.parametrize('interrupt', [False, True, 'approach_rejected'])
+def test_early_width_begins_after_selection_and_is_cancelled_before_cleanup(loop, interrupt, monkeypatch):
+    s = loop
+    s.cfg['gripper'] = {'pre_open_during_reporting': True}
+    s.gripper.begin_pre_open.side_effect = lambda *a, **kw: s.events.append(('width_start',))
+    s.gripper.pre_open.side_effect = lambda *a, **kw: s.events.append(('width_ready',)) or True
+    s.gripper.cancel_pre_open.side_effect = lambda: s.events.append(('width_cancel',))
+    s.gripper.disconnect.side_effect = lambda: s.events.append(('gripper_disconnect',))
+    if interrupt is True:
+        from efg.camera import CameraError
+        def fail_after_width(*args, **kwargs):
+            if ('width_start',) in s.events:
+                raise CameraError('lost camera after width command')
+        s.stream.set_marks.side_effect = fail_after_width
+    elif interrupt == 'approach_rejected':
+        monkeypatch.setattr(demo, 'approach_blended',
+                            lambda *a, **kw: s.events.append(('approach_rejected',)) or False)
+    demo.run(s.cfg, auto=True)
+    events = [entry[0] for entry in s.events]
+    assert events.index('selected') < events.index('width_start')
+    assert events.index('width_cancel') < events.index('gripper_disconnect')
+    if interrupt:
+        assert 'width_ready' not in events and 'approach' not in events
+        s.gripper.grip.assert_not_called()
+        if interrupt == 'approach_rejected':
+            assert events.index('approach_rejected') < events.index('width_cancel')
+    else:
+        assert events.index('width_start') < events.index('width_ready') < events.index('approach')
 
 
 @pytest.fixture
 def loop(monkeypatch, tmp_path):
+    # Simulated devices must never contend with an operator's live experiment.
+    # Keep the real lock implementation, scoped to this test's fake equipment.
+    from efg import experiment_runner
+    equipment_lease = experiment_runner.EquipmentLease
+    monkeypatch.setattr(experiment_runner, 'EquipmentLease',
+                        lambda: equipment_lease(tmp_path / 'fake-equipment.lock'))
     rows = np.zeros((2, 17))
     rows[:, 0] = [.9, .8]
     rows[:, 1:4] = [.04, .02, .02]
@@ -90,6 +127,7 @@ def loop(monkeypatch, tmp_path):
         lift[2, 3] += .3
         selected = SimpleNamespace(index=0, score=grasp.score, width_m=.04,
                                    open_width_m=.04, tilt_deg=0., p_base=grasp.translation.copy(),
+                                   reference_insertion_m=float(grasp.depth) if cfg['selection'].get('use_grasp_depth', True) else 0.,
                                    T_tcp_pre=pre, T_tcp_grasp=target, T_tcp_lift=lift)
         assert candidate_prepare is not None
         selected = candidate_prepare(selected)
@@ -98,7 +136,8 @@ def loop(monkeypatch, tmp_path):
 
     def prepare_pick(robot, selected, cfg, *, check, **kwargs):
         check()
-        return SimpleNamespace(check_start=Mock(), approach_commands=('pre', 'grasp'),
+        commands = (SimpleNamespace(radius=-1., speed=100.), SimpleNamespace(radius=-1., speed=20.))
+        return SimpleNamespace(check_start=Mock(), approach_commands=commands,
                                transfer_route=SimpleNamespace(name='checked route',
                                                                upper=selected.T_tcp_lift),
                                j7_range_deg=(0., 0.), speed_scale=1.)
@@ -121,9 +160,15 @@ def loop(monkeypatch, tmp_path):
         s.events.append(('home',))
 
     s.home = Mock(side_effect=home)
-    s.prepare_transfer = Mock(side_effect=lambda robot, pre, lift, *args, **kwargs:
-                              SimpleNamespace(transfer_sign=1, speed_scale=1., pre=pre,
-                                              upper=lift, continuous=False, route_name='configured'))
+    def prepare_transfer(robot, pre, lift, robot_cfg, drop_cfg, **kwargs):
+        start = pre.copy()
+        start[2, 3] -= .1
+        return SimpleNamespace(
+            transfer_sign=1, speed_scale=1., pre=pre, upper=lift,
+            continuous=False, single_ascent=False, route_name='configured',
+            commands=transfer_commands(start, pre, lift, 0., robot_cfg, drop_cfg))
+
+    s.prepare_transfer = Mock(side_effect=prepare_transfer)
     s.recovery = Mock(return_value=True)
     s.prompt = Mock(side_effect=AssertionError('automatic replanning must not prompt'))
     patches = {
@@ -145,6 +190,26 @@ def loop(monkeypatch, tmp_path):
     monkeypatch.setattr(demo.time, 'perf_counter', lambda: s.now)
     monkeypatch.setattr(demo.time, 'sleep', advance)
     return s
+
+
+def test_visualization_receives_selected_candidate_and_remaining_pool(loop, monkeypatch):
+    s = loop
+    select = demo.select_grasp
+
+    def reject_first(pool, *args, **kwargs):
+        report = select(pool[1:], *args, **kwargs)
+        report.selected.index = 1
+        report.rejected = [(0, 'motion rejected')]
+        return report
+
+    monkeypatch.setattr(demo, 'select_grasp', reject_first)
+    assert demo.run(s.cfg, auto=True)['success'] == 1
+    shown, selected, _ = s.viz.log_selected.call_args.args
+    assert len(shown) == 1
+    assert selected.index == 1
+    np.testing.assert_allclose(shown[0].translation, selected.p_base)
+    assert shown[0].score == selected.score == .8
+    assert ('approach', .45) in s.events
 
 
 def test_late_rejection_returns_unclosed_then_excludes_point_and_reinfers(loop):
@@ -235,6 +300,121 @@ def test_actual_fault_aborts_main_loop_without_reselection_or_exit_home(loop):
     assert s.viz.log_outcome.call_args.args[2] == 'abort'
 
 
+@pytest.mark.parametrize('policy,radius', [('reject', 0), ('report', 0), ('report', 20)])
+def test_live_loop_passes_full_frame_geometry_check_and_records_it(loop, monkeypatch, capsys, policy, radius):
+    from pathlib import Path
+    from efg.config import load_config
+    s = loop
+    cfg = load_config()
+    s.cfg['gripper'] = cfg['gripper']
+    s.cfg['execution_collision'] = cfg['execution_collision']
+    s.cfg['execution_collision']['insertion_policy'] = policy
+    s.cfg['robot']['pregrasp_blend_radius_mm'] = radius
+    checked = []
+    info = dict(clear=policy == 'reject', gap_m=.04, sweep_m=.1, clearance_m=.003,
+                voxel_size_m=.003, occupied_voxels=12 if policy == 'report' else 0,
+                backoff_m=0., policy=policy, enforced=policy != 'report',
+                configured_pregrasp_blend_radius_mm=radius, blended_entry_modeled=False)
+    def geometry(c):
+        checked.append(c.T_tcp_grasp.copy())
+        c.execution_geometry = info.copy()
+        return c
+    fake = SimpleNamespace(prepare=geometry)
+    factory = Mock(return_value=fake)
+    monkeypatch.setattr(demo.ExecutionScene, 'from_frame', factory)
+    original_select = demo.select_grasp
+    def select(pool, T, cfg, robot=None, *, candidate_prepare, geometry_prepare):
+        assert geometry_prepare == geometry
+        return original_select(pool, T, cfg, robot,
+                               candidate_prepare=lambda c: candidate_prepare(geometry_prepare(c)))
+    monkeypatch.setattr(demo, 'select_grasp', select)
+    stats = demo.run(s.cfg, auto=True)
+    assert stats['success'] == 1 and checked
+    args = factory.call_args.args
+    assert args[0].shape == (2, 2)  # complete captured depth, not detection output
+    files = list(Path(s.cfg['output']['dir']).rglob('*_execution_geometry.json'))
+    assert len(files) == 1
+    saved = json.loads(files[0].read_text())
+    assert saved['selected']['check'] == info
+    np.testing.assert_allclose(saved['selected']['T_base_tcp_grasp'], checked[0])
+    output = capsys.readouterr().out
+    assert ('점군 진단' in output) == (policy == 'report')
+    assert ('실물 접근' in output) == (policy == 'reject')
+    assert ('pre-grasp 연결 곡선은 미검사' in output) == (radius > 0)
+
+
+@pytest.mark.parametrize('policy', ['reject', 'trim', None])
+def test_enforced_blended_final_approach_is_rejected_before_robot_connection(loop, policy):
+    from efg.config import load_config
+    s = loop
+    cfg = load_config()
+    s.cfg['gripper'] = cfg['gripper']
+    s.cfg['execution_collision'] = cfg['execution_collision']
+    if policy is None:
+        s.cfg['execution_collision'].pop('insertion_policy')
+    else:
+        s.cfg['execution_collision']['insertion_policy'] = policy
+    s.cfg['robot']['pregrasp_blend_radius_mm'] = 20.
+    with pytest.raises(ValueError, match='pregrasp_blend_radius_mm=0'):
+        demo.run(s.cfg, auto=True)
+    demo.connect_robot.assert_not_called()
+
+
+@pytest.mark.parametrize('radius', [-1., float('nan'), float('inf')])
+def test_report_rejects_invalid_blend_radius_before_robot_connection(loop, radius):
+    from efg.config import load_config
+    s = loop
+    cfg = load_config()
+    s.cfg['gripper'] = cfg['gripper']
+    s.cfg['execution_collision'] = cfg['execution_collision']
+    s.cfg['robot']['pregrasp_blend_radius_mm'] = radius
+    with pytest.raises(ValueError, match='pregrasp_blend_radius_mm'):
+        demo.run(s.cfg, auto=True)
+    demo.connect_robot.assert_not_called()
+
+
+def test_auto_floor_correction_reaches_planning_and_actual_approach(loop, monkeypatch, capsys):
+    s = loop
+    s.cfg['floor_limit'] = dict(enabled=True, source='plane', plane_z_m=0.,
+                               clearance_m=.008, min_insertion_m=.010)
+    s.cfg['selection'].update(approach_extra_m=.05, use_grasp_depth=False)
+    select = demo.select_grasp
+    prepare = demo.prepare_pick
+    planned = []
+
+    def low_candidate(pool, T_base_cam, cfg, robot=None, *, candidate_prepare, floor_map=None):
+        assert floor_map is not None
+        def correct(cand):
+            cand.T_tcp_grasp[:3, :3] = np.diag([-1., 1., -1.])
+            cand.T_tcp_grasp[2, 3] = .003647913
+            cand.p_base = cand.T_tcp_grasp[:3, 3] - .05 * cand.T_tcp_grasp[:3, 2]
+            cand.T_tcp_pre = cand.T_tcp_grasp.copy()
+            cand.T_tcp_pre[2, 3] += .1
+            cand.T_tcp_lift = cand.T_tcp_grasp.copy()
+            cand.T_tcp_lift[2, 3] += .3
+            return candidate_prepare(cand)
+        return select(pool, T_base_cam, cfg, robot, candidate_prepare=correct)
+
+    def checked(robot, cand, cfg, **kwargs):
+        assert cand.T_tcp_grasp[2, 3] == pytest.approx(.008)
+        planned.append(cand)
+        return prepare(robot, cand, cfg, **kwargs)
+
+    approach = Mock(wraps=demo.approach_blended)
+    monkeypatch.setattr(demo, 'select_grasp', low_candidate)
+    monkeypatch.setattr(demo, 'prepare_pick', checked)
+    monkeypatch.setattr(demo, 'approach_blended', approach)
+    assert demo.run(s.cfg, auto=True)['success'] == 1
+    assert len(planned) == 1
+    np.testing.assert_allclose(approach.call_args.args[1], planned[0].T_tcp_pre)
+    np.testing.assert_allclose(approach.call_args.args[2], planned[0].T_tcp_grasp)
+    assert s.prepare_transfer.call_args.args[1][2, 3] == pytest.approx(.108)
+    output = capsys.readouterr().out
+    assert '평면 바닥 base Z 0.0 mm' in output
+    assert '삽입 4.4 mm 축소' in output
+    s.prompt.assert_not_called()
+
+
 @pytest.mark.parametrize('exhausted', ['detection', 'selection'])
 def test_automatic_exhaustion_waits_and_retries_new_frames_without_prompt(loop, exhausted):
     s = loop
@@ -310,7 +490,7 @@ def scale_loop(loop, monkeypatch):
         s.pilot = Pilot(settings, outdir, reader=s.reader)
         return s.pilot
 
-    def grip(*, check, on_command):
+    def grip(*, check, on_command, metrics=None):
         check()
         on_command('requested')
         s.events.append(('close_send',))
@@ -323,6 +503,55 @@ def scale_loop(loop, monkeypatch):
     for name in ('write_manifest', 'save_detection', 'draw_overlay', 'draw_score_grippers'):
         monkeypatch.setattr(demo, name, Mock())
     return s
+
+
+@pytest.mark.parametrize('exception', [False, True])
+def test_direct_cli_saves_motion_details_without_runner_even_on_exception(scale_loop, monkeypatch, exception):
+    from pathlib import Path
+    from efg.camera import CameraError
+    s = scale_loop
+
+    def approach(*args, metrics, **kwargs):
+        metrics.update(failure_message='saved approach failure',
+                       fault_snapshot={'error': 31, 'native_fault_info': [6, .143, 7.854]})
+        if exception:
+            raise CameraError('camera after command')
+        return False
+
+    monkeypatch.setattr(demo, 'approach_blended', approach)
+    demo.run(s.cfg, auto=True)  # controller=None, simulated equipment
+    files = list(Path(s.cfg['output']['dir']).rglob('*_motion.json'))
+    assert len(files) == 1
+    saved = json.loads(files[0].read_text())
+    assert saved['approach_execution']['fault_snapshot']['error'] == 31
+    assert saved['approach_execution']['arrived'] is False
+    assert saved['outcome'] == ('exception' if exception else 'abort')
+    s.gripper.grip.assert_not_called()
+
+
+@pytest.mark.parametrize('retryable', [True, False])
+def test_transfer_failure_preserves_full_reason_in_cycle_artifact(scale_loop, retryable):
+    from pathlib import Path
+
+    s = scale_loop
+    reason = '상승 경로 준비 실패: IK 불가 (SDK code=10, TCP=[...]); 실측 관절=[...]'
+    s.prepare_transfer.side_effect = PlanRejected(reason) if retryable else RuntimeError(reason)
+
+    def recovered(*args, **kwargs):
+        s.stream.quit_requested = True
+        return True
+
+    s.recovery.side_effect = recovered
+    assert demo.run(s.cfg, auto=True)['success'] == 0
+    paths = list(Path(s.cfg['output']['dir']).rglob('*_planning_failure.json'))
+    assert len(paths) == 1
+    saved = json.loads(paths[0].read_text())
+    assert saved['reason'] == reason
+    assert saved['retryable'] is retryable
+    assert saved['stage'] == 'transfer_planning'
+    assert len(saved['T_base_tcp_grasp']) == 4
+    s.gripper.grip.assert_not_called()
+    s.robot.arm.clean_error.assert_not_called()
 
 
 def test_scale_loop_measures_after_home_and_counts_one_delivery(scale_loop):
@@ -400,6 +629,36 @@ def test_scale_close_ack_then_fault_does_not_home_or_measure_again(scale_loop, m
     s.gripper.release.assert_not_called()
 
 
+@pytest.mark.parametrize('transfer_ok', [True, False])
+def test_passive_report_and_close_events_reach_cli_artifacts(scale_loop, monkeypatch, transfer_ok):
+    from efg.motion_evidence import MotionEvidence
+    s = scale_loop
+    s.robot.arm.default_is_radian = True
+    recorder = MotionEvidence(s.robot.arm)
+    s.robot.arm._efg_motion_evidence = recorder
+
+    def transfer(*args, **kwargs):
+        recorder._report(dict(joints=[.1] * 7, cartesian=[350, -49, 129, 3.04, .15, -.12],
+                              state=2 if transfer_ok else 4,
+                              error_code=0 if transfer_ok else 24, warn_code=0, cmdnum=0))
+        return transfer_ok
+
+    monkeypatch.setattr(demo, 'lift_and_transfer_blended', transfer)
+    stats = demo.run(s.cfg, auto=True)
+    assert stats['success'] == int(transfer_ok)
+    saved = json.loads((s.pilot.outdir / 'cycle001_attempt00_motion.json').read_text())
+    evidence = saved['controller_evidence']
+    assert evidence['summary']['error_codes'] == ([] if transfer_ok else [24])
+    events = [event['event'] for event in evidence['events']]
+    assert events.index('gripper_close_requested') < events.index('gripper_close_acknowledged')
+    assert events[-1] == 'execution_end'
+    last = json.loads((s.pilot.outdir / 'last_controller_evidence.json').read_text())
+    assert last['samples'] == evidence['samples']
+    if not transfer_ok:
+        s.home.assert_called_once()
+        s.gripper.release.assert_not_called()
+
+
 def test_scale_replan_is_not_an_executed_grasp(scale_loop):
     s = scale_loop
     s.weights = [100, 100, 120]
@@ -440,12 +699,41 @@ def test_scale_pending_trial_survives_another_device_cleanup_error(scale_loop):
     s.gripper.grip.side_effect = lambda **kw: (kw['on_command']('requested') or
                                               (_ for _ in ()).throw(OSError('link lost')))
     s.viz.close.side_effect = RuntimeError('viewer cleanup failed')
-    with pytest.raises(RuntimeError, match='viewer cleanup failed'):
+    with pytest.raises(OSError, match='link lost'):
         demo.run(s.cfg, auto=True)
     summary = json.loads((s.pilot.outdir / 'delivery_summary.json').read_text())
     assert summary['execution_unknown'] == 1
     assert summary['executed'] == summary['nonexecuted'] == 0
     s.home.assert_called_once()
+    s.detector.close.assert_called_once()
+    s.stream.stop.assert_called_once()
+    s.gripper.disconnect.assert_called_once()
+    s.robot.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize('failed_device', ['viewer', 'detector', 'camera', 'gripper'])
+def test_device_cleanup_error_does_not_skip_remaining_disconnects(loop, failed_device):
+    s = loop
+    actions = {'viewer': s.viz.close, 'detector': s.detector.close,
+               'camera': s.stream.stop, 'gripper': s.gripper.disconnect}
+    actions[failed_device].side_effect = RuntimeError(f'{failed_device} cleanup failed')
+    with pytest.raises(RuntimeError, match=f'{failed_device} cleanup failed'):
+        demo.run(s.cfg, auto=True)
+    for action in actions.values():
+        action.assert_called_once()
+    s.robot.disconnect.assert_called_once()
+    s.stop.restore.assert_called_once()
+
+
+def test_exit_home_failure_is_reported_after_all_devices_disconnect(loop):
+    s = loop
+    s.home.side_effect = [None, RuntimeError('home motion failed')]
+    with pytest.raises(RuntimeError, match='home motion failed'):
+        demo.run(s.cfg, auto=True)
+    assert s.home.call_count == 2
+    s.stream.stop.assert_called_once()
+    s.gripper.disconnect.assert_called_once()
+    s.robot.disconnect.assert_called_once()
 
 
 def test_scale_invalid_threshold_fails_before_any_hardware(scale_loop):

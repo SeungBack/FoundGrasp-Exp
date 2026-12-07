@@ -92,8 +92,26 @@ def test_preflight_and_execution_submit_identical_motion_parameters(scene, monke
     s.robot.stop_motion.assert_not_called()
 
 
+@pytest.mark.parametrize('joint_fault', [False, True])
+def test_zero_radius_connection_has_no_arrival_wait_and_keeps_joint_guard(scene, monkeypatch, joint_fault):
+    from dataclasses import replace
+
+    s = scene
+    plan = prepare(s)
+    commands = (replace(plan.commands[0], radius=0.), *plan.commands[1:])
+    plan = replace(plan, commands=commands, nominal_commands=commands)
+    monkeypatch.setattr(motion, 'wait_tcp_stopped', Mock(side_effect=AssertionError('unexpected stop')))
+    if joint_fault:
+        s.robot.arm.get_servo_angle.return_value = 0, [0.] * 6 + [91.]
+    assert run(s, plan) is (not joint_fault)
+    executed = actual_writes(s)
+    assert len(executed) == (1 if joint_fault else 3)
+    assert executed[0][2]['radius'] == 0
+    s.robot.arm.clean_error.assert_not_called()
+
+
 @pytest.mark.parametrize('intermediate', [False, True])
-def test_all_segments_are_queued_before_arrival_polling(scene, monkeypatch, intermediate):
+def test_all_segments_are_queued_without_arrival_wait_but_with_health_checks(scene, monkeypatch, intermediate):
     s = scene
     plan = prepare(s)
     if intermediate:
@@ -112,13 +130,17 @@ def test_all_segments_are_queued_before_arrival_polling(scene, monkeypatch, inte
     def state():
         count = len(actual_writes(s))
         polls.append(count)
-        assert count in (0, total)  # The initial stationary-state guard is permitted.
+        # Nonblocking health queries are permitted between Cartesian commands;
+        # arrival confirmation/sleep must wait until all commands are queued.
+        if count != total:
+            assert s.clock[0] == 0
         return 0, 2
 
     s.robot.arm.get_state.side_effect = state
     monkeypatch.setattr(motion, 'wait_tcp_stopped', Mock(side_effect=AssertionError('upper stop')))
     assert run(s, plan)
     assert total in polls
+    assert 1 in polls
     assert s.clock[0] >= s.drop['arrival_confirm_s']
 
 

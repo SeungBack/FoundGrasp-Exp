@@ -10,21 +10,24 @@ cd ~/exp_foundgrasp
 # foundgrasp | anygrasp | rngnet | gfla 중 하나만 변경
 grasp_detector=foundgrasp
 
-# 실제 로봇 실행: 홈 복귀 후 자동 파지·이송 반복
-python run.py --config configs/benchmark.yaml --grasp-detector "$grasp_detector"
+# 실제 로봇 실행: 홈 복귀 후 자동 파지·이송, 현재 최대 10회
+python run.py --config configs/base.yaml --grasp-detector "$grasp_detector"
 ```
 
-카메라 검출만 확인하려면 같은 명령에 `--dry-run`을 추가합니다.
+기본 실행 명령은 `python run.py` 하나입니다. `base.yaml`의 횟수 제한과 실행 기록을
+함께 적용합니다. 현재 최대 10회이며, 저울 미연결·측정 실패는 실행을 막지 않습니다.
+
+카메라 검출만 1회 확인하려면 같은 명령에 `--dry-run`을 추가합니다.
 로봇은 움직이지 않으므로 카메라가 이미 스캔 자세에 있어야 합니다.
 
 ```bash
-python run.py --config configs/benchmark.yaml --grasp-detector "$grasp_detector" --dry-run
+python run.py --config configs/base.yaml --grasp-detector "$grasp_detector" --dry-run
 ```
 
-- 설정: [configs/default.yaml](configs/default.yaml). 일시 변경은 `--set 항목=값`.
-- 비교 실험은 네 방법 모두 **`configs/benchmark.yaml`** 사용. `python run.py`만 실행하면 FoundGrasp 단독 설정입니다.
+- 설정: [configs/base.yaml](configs/base.yaml). 일시 변경은 `--set 항목=값`.
+- 기본 실행·비교·콘솔·통합 시험은 모두 **`configs/base.yaml`**을 사용합니다. 기본 검출기는 FoundGrasp입니다.
 - 비교군의 별도 Conda 환경은 자동으로 실행됩니다. Rerun도 별도 창으로 열립니다.
-- 기록: `outputs/`의 실행 폴더에 설정·입력 프레임·후보·시간, 별도 `.rrd`에 시각화 저장.
+- 기록: `outputs/runs/<시각>/`에 설정·실행 이벤트, 기존 `outputs/` 실행 폴더에 입력 프레임·후보·시간, 별도 `.rrd`에 시각화 저장.
 - 모델 고유 필터·폭·추가 입력의 차이: [비교 조건](docs/benchmark_protocol.md).
 - 설치·저장 프레임 추론·상세 설정: [상세 가이드](docs/guide.md).
 - 실험 GUI 실행·자동 저장·판정 검토: [실험 콘솔 사용법](docs/experiment_console.md).
@@ -33,7 +36,7 @@ python run.py --config configs/benchmark.yaml --grasp-detector "$grasp_detector"
 
 ```bash
 conda activate foundgrasp
-python scripts/run_console.py --config configs/scale_pilot.yaml --grasp-detector foundgrasp
+python run.py --gui
 ```
 
 브라우저에서 **http://127.0.0.1:8766/** 을 엽니다. 화면에서 시작을 눌러야 장비를 연결합니다.
@@ -77,7 +80,7 @@ python scripts/check_delivery.py --min-increase-g 1 --threshold-rule direct \
 판정을 실제 로봇 루프에 연결할 수 있습니다. 아래 명령은 로봇을 움직입니다.
 
 ```bash
-python run.py --config configs/scale_pilot.yaml --grasp-detector "$grasp_detector"
+python run.py --config configs/base.yaml --grasp-detector "$grasp_detector"
 ```
 
 목적지 수거함 아래 저울에서, 파지 전 기준보다 임계값 이상 증가한 첫 보고를 도착으로 판정합니다.

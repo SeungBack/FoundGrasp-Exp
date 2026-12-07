@@ -9,6 +9,15 @@ from efg import demo, perception
 from efg.camera import CameraError
 
 
+@pytest.fixture(autouse=True)
+def isolated_equipment_lease(monkeypatch, tmp_path):
+    # These tests use simulated devices while a real experiment may be running.
+    from efg import experiment_runner
+    equipment_lease = experiment_runner.EquipmentLease
+    monkeypatch.setattr(experiment_runner, 'EquipmentLease',
+                        lambda: equipment_lease(tmp_path / 'fake-equipment.lock'))
+
+
 class FakeStream:
     def __init__(self):
         self.failed = False
@@ -45,6 +54,7 @@ def setup_pick(monkeypatch):
     stream = FakeStream()
     selected = SimpleNamespace(
         index=0, score=0.25, width_m=0.04, open_width_m=0.048,
+        reference_insertion_m=0.,
         tilt_deg=0.0, p_base=np.array([0.3, 0.0, 0.1]),
         T_tcp_pre=np.eye(4), T_tcp_grasp=np.eye(4), T_tcp_lift=np.eye(4))
     selected.T_tcp_pre[2, 3] = 0.2
@@ -72,6 +82,27 @@ def assert_only_pregrasp(p):
     np.testing.assert_array_equal(p.move.call_args.args[1], p.selected.T_tcp_pre)
     p.robot.arm.set_tcp_maxacc.assert_not_called()
     p.gripper.grip.assert_not_called()
+
+
+@pytest.mark.parametrize('report', [
+    (0, [31, 0]), (0, [24, 0]), (0, [0, 14]), (-1, [31, 0]),
+    (0, None), (0, []), (0, ['31', 0]), RuntimeError('disconnected'),
+])
+def test_console_abort_detail_preserves_reason_and_never_clears_fault(report):
+    robot = Mock()
+    if isinstance(report, Exception):
+        robot.arm.get_err_warn_code.side_effect = report
+    else:
+        robot.arm.get_err_warn_code.return_value = report
+    message = demo._abort_detail(robot, '상승/이송 이동')
+    assert message.startswith('상승/이송 이동')
+    if report == (0, [31, 0]):
+        assert '로봇 오류 31' in message and '충돌 감지' in message
+    elif report == (0, [24, 0]):
+        assert '로봇 오류 24' in message
+    else:
+        assert message == '상승/이송 이동'
+    assert [call[0] for call in robot.arm.mock_calls] == ['get_err_warn_code']
 
 
 @pytest.mark.parametrize('recovery_ok', [True, False])
@@ -114,32 +145,54 @@ def test_actual_fault_after_approach_does_not_attempt_automatic_recovery(setup_p
     p.gripper.grip.assert_not_called()
 
 
-@pytest.mark.parametrize('actual_j7,expected,recover', [
-    (88.514187, 'replan', True), (90.067247, 'abort', False),
+@pytest.mark.parametrize('actual_j7,expected', [
+    (80.52, 'success'), (88.514187, 'success'), (90.067247, 'abort'),
 ])
-def test_measured_grasp_reserve_is_checked_before_closing(
-        setup_pick, monkeypatch, actual_j7, expected, recover):
+def test_measured_grasp_replans_with_hard_limits_without_reapplying_candidate_reserve(
+        setup_pick, monkeypatch, actual_j7, expected):
     p = setup_pick
     p.cfg['selection'] = {'j7_limit_deg': [-89., 90.], 'j7_selection_margin_deg': 10.}
     p.selected.pick_plan = SimpleNamespace(
         check_start=Mock(), approach_commands=('pre', 'grasp'),
-        transfer_route=object(), speed_scale=1.)
+        transfer_route=None, speed_scale=1.)
     p.robot.get_joints_deg.return_value = [0.] * 6 + [actual_j7]
-    # Keep real prepare_transfer: this verifies propagation of the planning
-    # reserve from the application, not only a mocked rejection branch.
+    p.robot.flange_ik_joints_deg.return_value = [0.] * 6 + [80.52]
+    p.gripper.grip.return_value = True, 20.
+    p.gripper.release.return_value = True
+    # Real prepare_transfer still checks every path sample and native command.
     monkeypatch.setattr(demo, 'approach_blended', Mock(return_value=True))
+    monkeypatch.setattr(demo, 'lift_and_transfer_blended', Mock(return_value=True))
     recovery = Mock(return_value=True)
     monkeypatch.setattr(demo, 'recover_unclosed_pick', recovery)
     result, _ = demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
                                      auto=True, stream=p.stream)
     assert result == expected
-    assert recovery.call_count == int(recover)
-    if recover:
-        assert recovery.call_args.kwargs['j7_limits'] == [-89., 90.]
+    recovery.assert_not_called()
+    assert p.gripper.grip.call_count == int(expected == 'success')
+    assert p.gripper.release.call_count == int(expected == 'success')
+    if expected == 'abort':
+        p.robot.arm.set_position.assert_not_called()
+        p.robot.arm.set_servo_angle.assert_not_called()
+    p.robot.arm.clean_error.assert_not_called()
+
+
+def test_measured_route_still_rejects_interior_hard_limit_breach(setup_pick, monkeypatch):
+    p = setup_pick
+    p.cfg['selection'] = {'j7_limit_deg': [-89., 90.], 'j7_selection_margin_deg': 10.}
+    p.selected.pick_plan = SimpleNamespace(check_start=Mock(), approach_commands=('pre', 'grasp'),
+                                          transfer_route=None, speed_scale=1.)
+    p.robot.get_joints_deg.return_value = [0.] * 6 + [80.52]
+    p.robot.flange_ik_joints_deg.side_effect = lambda T: (
+        [0.] * 6 + [91. if .1 < T[2, 3] < .2 else 80.52])
+    monkeypatch.setattr(demo, 'approach_blended', Mock(return_value=True))
+    recovery = Mock(return_value=True)
+    monkeypatch.setattr(demo, 'recover_unclosed_pick', recovery)
+    result, _ = demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
+                                    auto=True, stream=p.stream)
+    assert result == 'replan'
+    recovery.assert_called_once()
     p.gripper.grip.assert_not_called()
-    p.gripper.release.assert_not_called()
     p.robot.arm.set_position.assert_not_called()
-    p.robot.arm.set_servo_angle.assert_not_called()
     p.robot.arm.clean_error.assert_not_called()
 
 
@@ -185,8 +238,9 @@ def test_preopen_monitors_moving_robot_and_never_queues_approach_on_fault(
         raise AssertionError('fault must interrupt width adjustment')
 
     p.gripper.pre_open.side_effect = opening
-    assert demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg, auto=True,
-                               stream=p.stream) == ('abort', '연속 접근 이동')
+    result = demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg, auto=True,
+                                stream=p.stream)
+    assert result[0] == 'abort' and result[1].startswith('연속 접근 이동: 접근 중 폭 조절')
     assert p.robot.arm.set_position.call_count == 1
     p.robot.stop_motion.assert_called_once()
     p.robot.arm.clean_error.assert_not_called()
@@ -403,7 +457,7 @@ def test_close_checks_robot_before_lifting_even_without_grasp_verdict(
     monkeypatch.setattr(demo, "lift_and_transfer_blended", transfer)
     p.robot.arm.get_c31_error_info.return_value = 0, [1, 2., 3.]
 
-    def close(*, check):
+    def close(*, check, on_command=None, metrics=None):
         if fault == "collision":
             p.robot.arm.get_err_warn_code.return_value = 0, [31, 14]
         elif fault == "state":
@@ -419,9 +473,12 @@ def test_close_checks_robot_before_lifting_even_without_grasp_verdict(
         return False, 0.
 
     p.gripper.grip.side_effect = close
-    assert demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
-                               auto=True, stream=p.stream, grip_check=False) == (
-                                   "abort", "파지 닫힘")
+    recorded = {}
+    result = demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
+                                auto=True, stream=p.stream, grip_check=False,
+                                on_motion=recorded.update)
+    assert result[0] == 'abort' and result[1].startswith('파지 닫힘: 파지 닫힘 중 로봇')
+    assert recorded['close_execution']['failure_message'] in result[1]
     transfer.assert_not_called()
     p.gripper.release.assert_not_called()
     p.robot.stop_motion.assert_called_once()
@@ -440,7 +497,7 @@ def test_close_execution_error_is_not_an_empty_grasp(setup_pick, monkeypatch, st
         p.gripper.stop.side_effect = OSError("Modbus unavailable")
     assert demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
                                auto=True, stream=p.stream, grip_check=False) == (
-                                   "abort", "파지 닫힘")
+                                   "abort", "파지 닫힘: close did not start")
     transfer.assert_not_called()
     p.gripper.release.assert_not_called()
     p.gripper.stop.assert_called_once()
@@ -454,7 +511,7 @@ def test_close_monitors_camera_and_stop_request(setup_pick, monkeypatch, reason)
     monkeypatch.setattr(demo, "lift_and_transfer_blended", transfer)
     stop = SimpleNamespace(requested=False)
 
-    def close(*, check):
+    def close(*, check, on_command=None, metrics=None):
         p.stream.failed = reason == "camera"
         stop.requested = reason == "stop"
         check()
@@ -466,20 +523,21 @@ def test_close_monitors_camera_and_stop_request(setup_pick, monkeypatch, reason)
             demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
                                 auto=True, stream=p.stream, stop=stop)
     else:
-        assert demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
-                                   auto=True, stream=p.stream, stop=stop) == (
-                                       "abort", "파지 닫힘")
+        with pytest.raises(demo._PlanningStopped, match='사용자 정지 요청'):
+            demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
+                                auto=True, stream=p.stream, stop=stop)
     transfer.assert_not_called()
     p.gripper.release.assert_not_called()
     p.gripper.stop.assert_called_once()
 
 
-@pytest.mark.parametrize("arrived,opened,failure_stage", [
-    (True, True, None), (True, False, None), (False, True, None),
-    (False, True, "조인트 이송 사전 검사"),
+@pytest.mark.parametrize("arrived,opened,failure_stage,failure_message", [
+    (True, True, None, None), (True, False, None, None), (False, True, None, None),
+    (False, True, "조인트 이송 사전 검사", None),
+    (False, True, '복귀 이동', '복귀 정지 확인 실패 — 상승·이송 미전송 (state=5, error=31, warn=0, pending=0)'),
 ])
 def test_release_requires_completed_transfer(setup_pick, monkeypatch, arrived, opened,
-                                             failure_stage):
+                                             failure_stage, failure_message):
     p = setup_pick
     p.selected.transfer_sign = -1
     p.gripper.grip.return_value = True, 40.
@@ -495,17 +553,29 @@ def test_release_requires_completed_transfer(setup_pick, monkeypatch, arrived, o
         np.testing.assert_array_equal(checked_pose[:3, :3], np.diag([-1., -1., 1.]))
         if failure_stage:
             kwargs["metrics"]["failure_stage"] = failure_stage
+        if failure_message:
+            kwargs['metrics']['failure_message'] = failure_message
         return arrived
 
     monkeypatch.setattr(demo, "lift_and_transfer_blended", transfer)
+    motion_record = {}
     result = demo.pick_and_place(p.robot, p.gripper, p.selected, p.cfg,
-                                auto=True, stream=p.stream)
+                                auto=True, stream=p.stream, on_motion=motion_record.update)
+    assert motion_record['transfer_plan']['commands'][-1]['kind'] == 'joint'
+    assert 'transfer_execution' in motion_record
+    if failure_stage:
+        assert motion_record['transfer_execution']['failure_stage'] == failure_stage
+    if failure_message:
+        assert motion_record['transfer_execution']['failure_message'] == failure_message
     if arrived:
         assert result == (("success", None) if opened else ("abort", "릴리즈 개방 실패"))
         p.gripper.release.assert_called_once()
         assert p.gripper.release.call_args.args == (p.selected.open_width_m,)
     else:
-        assert result == ("abort", failure_stage or "상승/이송 이동")
+        expected = failure_stage or "상승/이송 이동"
+        if failure_message:
+            expected += ': ' + failure_message
+        assert result == ("abort", expected)
         p.gripper.release.assert_not_called()
     p.move.assert_not_called()
 
@@ -719,10 +789,11 @@ def test_run_cleans_up_camera_failure_without_exit_home(
     p.robot.disconnect.assert_called_once_with()
 
 
-@pytest.mark.parametrize("failure", ["home", "camera", "stop", "gripper"])
+@pytest.mark.parametrize("failure", ["home", "camera", "stop", "gripper", "drop", "drop_success"])
 def test_startup_failure_never_calibrates_before_home_or_homes_on_exit(
         setup_pick, monkeypatch, tmp_path, failure):
     from efg import gripper as gripper_module
+    from efg import drop_target
 
     p = setup_pick
     cfg = p.cfg | {
@@ -736,6 +807,22 @@ def test_startup_failure_never_calibrates_before_home_or_homes_on_exit(
     stop = Mock(requested=False)
     constructor = Mock(return_value=p.gripper)
     p.gripper.connect.side_effect = RuntimeError("gripper startup failed")
+    resolved_cfg = cfg
+    if failure in ('drop', 'drop_success'):
+        from copy import deepcopy
+        cfg['drop']['height_offset_mm'] = 100
+        resolved_cfg = deepcopy(cfg)
+        resolved_cfg['drop'].update(joints_deg=[1.] * 7, height_offset_mm=0,
+            height_resolution=dict(reference_tcp_mm_rad=[0., 0., 246., 0., 0., 0.],
+                                   target_tcp_mm_rad=[0., 0., 346., 0., 0., 0.]))
+        def resolve(robot, config):
+            assert robot is p.robot and config is cfg
+            home.assert_called_once()
+            constructor.assert_not_called()
+            if failure == 'drop':
+                raise RuntimeError('drop IK failed')
+            return resolved_cfg
+        monkeypatch.setattr(drop_target, 'resolve_drop_height', resolve)
 
     def home(*args):
         constructor.assert_not_called()
@@ -757,14 +844,14 @@ def test_startup_failure_never_calibrates_before_home_or_homes_on_exit(
     monkeypatch.setattr(demo, "load_payload_check", Mock(return_value=None))
     monkeypatch.setattr(demo, "go_home", home)
 
-    if failure in ("home", "gripper"):
+    if failure in ("home", "gripper", "drop", "drop_success"):
         with pytest.raises(RuntimeError, match="failed"):
             demo.run(cfg)
     else:
         assert demo.run(cfg)["cycles"] == 0
     home.assert_called_once_with(p.robot, cfg)
-    if failure == "gripper":
-        constructor.assert_called_once_with(cfg)
+    if failure in ("gripper", "drop_success"):
+        constructor.assert_called_once_with(resolved_cfg)
         p.gripper.disconnect.assert_called_once_with()
     else:
         constructor.assert_not_called()

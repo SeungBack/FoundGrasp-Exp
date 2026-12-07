@@ -1,0 +1,2 @@
+# Opt-in read/write access for DYMO M25 Zero Scale output; no other HID device.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0922", ATTRS{idProduct}=="8009", GROUP="plugdev", MODE="0660"

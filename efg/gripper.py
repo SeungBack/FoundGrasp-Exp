@@ -104,6 +104,8 @@ class GripperCtl:
         self.close_probe_on_connect = bool(g.get("close_probe_on_connect", True))
         self.g = KorasGripper(self.port, slave_id=self.slave_id)
         self._visual_status = None
+        self._pending_pre_open = None
+        self._close_metrics = None
 
     # --- 반전 보정 헬퍼: 이 모듈 안에서는 항상 "논리" 값(100=열림)을 쓴다 ---
     def _set_raw_open_pct(self, pct):
@@ -138,10 +140,39 @@ class GripperCtl:
 
     def _read_status(self):
         s = self.g.read_status()
+        stamp = time.monotonic() if s is not None or self._close_metrics is not None else None
         if s is not None:
             self._visual_status = (self._pos_pct(s) / 100.0 * self.stroke_mm / 1000.0,
-                                   time.monotonic())
+                                   stamp)
+        if self._close_metrics is not None:
+            metrics = self._close_metrics
+            sample = self._close_status_snapshot(s, stamp)
+            samples = metrics['status_samples']
+            if len(samples) == 256:
+                samples.pop(0)
+                metrics['dropped_status_samples'] += 1
+            samples.append(sample)
+            metrics['status_sample_count'] += 1
         return s
+
+    def _close_status_snapshot(self, status, stamp=None):
+        """Copy an existing read; motor current is not arm force or grasp proof."""
+        result = dict(host_monotonic_s=time.monotonic() if stamp is None else stamp,
+                      available=status is not None)
+        if status is None:
+            return result
+        for name in ('finger_pos', 'motor_cur', 'states', 'voltage'):
+            try:
+                value = float(getattr(status, name))
+                result[name] = value if math.isfinite(value) else None
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                result[name] = None
+        try:
+            position = float(self._pos_pct(status))
+            result['logical_open_pct'] = position if math.isfinite(position) else None
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            result['logical_open_pct'] = None
+        return result
 
     def _require_status(self, retries=3):
         """상태 읽기 (재시도 포함). 실패 시 RuntimeError."""
@@ -292,7 +323,8 @@ class GripperCtl:
         time.sleep(0.2)
         return send_fn()
 
-    def _move_cmd(self, send_fn, target_pct, desc, check=None, diagnostics=None):
+    def _move_cmd(self, send_fn, target_pct, desc, check=None, diagnostics=None, issued=None,
+                  *, initial_status=None):
         """이동 명령 전송 + 실제 이동 시작 검증 (미시작 시 1회 재전송).
 
         이미 목표 근처면 이동이 없는 게 정상이므로 전송만 하고 성공 처리.
@@ -314,9 +346,22 @@ class GripperCtl:
                        and not status.fault and not status.initialized)
             return failed(communication=status is None or (not acknowledged and healthy))
 
+        if issued is not None:
+            # An early pre-open already sent attempt 1. Consume its ACK once;
+            # retain the old status as the motion-start reference. A retry still
+            # sends at most one additional command, exactly as the blocking path.
+            s0, acknowledgement = issued
+            first_ack = [acknowledgement]
+            original_send = send_fn
+
+            def send_fn():
+                return first_ack.pop() if first_ack else original_send()
         if check:
             check()
-        s0 = self._read_status()
+        if issued is None:
+            # grip() has just read/validated this status. Reuse that same-call
+            # snapshot rather than add another synchronous Modbus round trip.
+            s0 = self._read_status() if initial_status is None else initial_status
         if check:
             check()
         if s0 is None:
@@ -417,19 +462,79 @@ class GripperCtl:
             return False
         return True
 
-    def pre_open(self, width_m, check=None):
+    def _pre_open_pct(self, width_m):
+        width_m = float(width_m)
+        if not math.isfinite(width_m) or width_m < 0:
+            raise ValueError('pre-open 폭은 유한한 0 이상의 값이어야 합니다')
+        return min(100.0, (width_m * 1000.0 + self.pre_open_margin_mm)
+                   / self.stroke_mm * 100.0)
+
+    def begin_pre_open(self, width_m, check=None):
+        """Send the position command early at the accepted, stationary scan pose.
+
+        No thread, reconnect, initialization or arrival wait. The caller must
+        still call pre_open for the SAME width before final approach. False
+        means no healthy ACK; the usual verified retry/reconnect occurs there.
+        """
+        if self._pending_pre_open is not None:
+            raise RuntimeError('이전 pre-open 도착 확인이 끝나지 않았습니다')
+        pct = self._pre_open_pct(width_m)
+        if check:
+            check()
+        status = self._read_status()
+        if check:
+            check()
+        if (status is None or status.fault or not status.enabled or status.initialized):
+            return False
+        # Retain ownership before I/O, including an interrupted/lost ACK.
+        pending = dict(pct=pct, status=status, acknowledged=False,
+                       sent_at=time.monotonic())
+        self._pending_pre_open = pending
+        pending['acknowledged'] = bool(self._set_raw_open_pct(pct))
+        return pending['acknowledged']
+
+    def cancel_pre_open(self):
+        """Cancel only an unconsumed early width command; never release a grasp."""
+        if self._pending_pre_open is not None:
+            self._pending_pre_open = None
+            return self.g.stop()
+
+    def pre_open(self, width_m, check=None, metrics=None):
+        """Verify width before approach, optionally finishing an early command."""
+        pending, self._pending_pre_open = self._pending_pre_open, None
+        ok = False
+        try:
+            pct = self._pre_open_pct(width_m)
+            if pending is not None and not math.isclose(pending['pct'], pct, abs_tol=1e-9):
+                raise RuntimeError('미리 보낸 pre-open 폭과 최종 접근 폭이 다릅니다')
+            if metrics is not None:
+                metrics.update(early_command=pending is not None,
+                               early_lead_s=(0. if pending is None else
+                                             time.monotonic() - pending['sent_at']))
+            issued = None if pending is None else (pending['status'], pending['acknowledged'])
+            ok = self._finish_pre_open(width_m, check=check, issued=issued)
+            return ok
+        finally:
+            if pending is not None and not ok:
+                try:
+                    self.g.stop()
+                except Exception as exc:
+                    print(f'경고: pre-open 중단 후 그리퍼 정지 실패 ({exc})')
+
+    def _finish_pre_open(self, width_m, check=None, issued=None):
         """목표 그립 폭 + 여유(mm)만큼만 개방 — 접근 중 주변 충돌 최소화.
 
         시작·도달 검증 + 잼 보호 포함. 통신 실패만 포트를 재연결하고 한 번 재시도한다.
         """
-        open_mm = width_m * 1000.0 + self.pre_open_margin_mm
-        pct = min(100.0, open_mm / self.stroke_mm * 100.0)
+        pct = self._pre_open_pct(width_m)
         detail(f"pre-open 목표: {pct:.0f}% (그립 폭 {width_m * 1000:.0f}mm + "
               f"여유 {self.pre_open_margin_mm:.0f}mm)")
         def attempt():
+            nonlocal issued
             diagnostics = {}
+            first, issued = issued, None
             if not self._move_cmd(lambda: self._set_raw_open_pct(pct), pct, "pre-open",
-                                  check=check, diagnostics=diagnostics):
+                                  check=check, diagnostics=diagnostics, issued=first):
                 return False, diagnostics.get('communication_failed', False)
             ok, s = self._wait_settle(jam_protect=True,
                                       min_wait_s=self.pre_open_min_wait_s, check=check)
@@ -532,7 +637,7 @@ class GripperCtl:
                 return False
             release_mm = min(self.stroke_mm, max(width_mm, start_pct * self.stroke_mm / 100)
                              + self.release_margin_mm)
-            # Full-stroke feedback has plateaued at 98.2–98.9 mm on the 100 mm tool.
+            # Previous logs with a 100 mm stroke calibration plateaued at 98.2–98.9 mm.
             # Keep the tighter clearance tolerance for all non-saturated targets.
             at_limit = release_mm == self.stroke_mm
             clearance_tolerance_mm = min(.5, self.release_margin_mm * .1)
@@ -635,7 +740,7 @@ class GripperCtl:
                 except Exception as exc:
                     print(f"경고: 릴리즈 실패 후 그리퍼 정지 실패 ({exc})")
 
-    def grip(self, check=None, on_command=None):
+    def grip(self, check=None, on_command=None, *, metrics=None):
         """닫아서 파지. 반환: (success, finger_pos_pct).
 
         이동 시작 검증(재전송 1회) 후, 접촉 정지가 정상이므로 잼 보호 없이
@@ -647,34 +752,67 @@ class GripperCtl:
         대기 중, 정착 후의 외부 로봇/카메라 상태를 검사한다.
         on_command는 실제 close 송신 직전 requested, 직후 acknowledged(bool)를
         알린다. 재전송도 같은 파지 시도이며 ACK 유실은 미실행을 뜻하지 않는다.
+        metrics는 기존 상태 판독과 호스트 시각만 보존한다. 추가 I/O나 대기 없음.
+        모터 전류는 팔 외력 측정값이 아니며 위치 정착은 물체 파지 성공의 증명이 아니다.
         """
+        previous_metrics = self._close_metrics
+        if metrics is not None:
+            for name in ('before', 'after', 'requested_monotonic_s', 'acknowledged_monotonic_s',
+                         'settled_monotonic_s', 'failed_monotonic_s'):
+                metrics.pop(name, None)
+            metrics.update(
+                clock='host time.monotonic; receive/event times, not device timestamps',
+                status_units=dict(finger_pos='raw 0.1% ticks', motor_cur='mA',
+                                  logical_open_pct='%', voltage='V', states='raw bit field'),
+                meaning='Existing gripper reads only; motor current is not arm external force; '
+                        'settled position does not establish a successful grasp',
+                started_monotonic_s=time.monotonic(),
+                configured_force_pct=self.force_pct, configured_speed_pct=self.speed_pct,
+                status_samples=[], status_sample_limit=256, status_sample_count=0,
+                dropped_status_samples=0, events=[])
+        self._close_metrics = metrics
+
+        def record(event, **details):
+            if metrics is not None:
+                stamp = time.monotonic()
+                metrics['events'].append(dict(event=event, host_monotonic_s=stamp, **details))
+                metrics[event + '_monotonic_s'] = stamp
+
         send = ((lambda: self._set_raw_open_pct(0.0))
                 if self.grip_mode == "position" else self._cmd_close)
-        if on_command is not None:
+        if on_command is not None or metrics is not None:
             raw_send = send
 
             def send():
                 # Journal before I/O: a lost ACK or process interruption must
                 # not erase a potentially executed grasp from the denominator.
-                on_command("requested")
+                record('requested')
+                if on_command is not None:
+                    on_command("requested")
                 acknowledged = raw_send()
-                on_command("acknowledged", bool(acknowledged))
+                record('acknowledged', accepted=bool(acknowledged))
+                if on_command is not None:
+                    on_command("acknowledged", bool(acknowledged))
                 return acknowledged
 
         try:
             if check:
                 check()
             s0 = self._read_status()
+            if metrics is not None:
+                metrics['before'] = self._close_status_snapshot(s0)
             if s0 is None or s0.fault or not s0.enabled or s0.initialized:
                 raise RuntimeError(f"그리퍼 닫힘 시작 상태 오류 — 상승하지 않습니다 "
                                    f"[{self._fmt_status(s0)}]")
             p0 = self._pos_pct(s0)
             if not math.isfinite(p0) or not 0 <= p0 <= 100:
                 raise RuntimeError("그리퍼 닫힘 시작 위치 판독 오류 — 상승하지 않습니다")
-            if not self._move_cmd(send, 0.0, "파지(close)", check=check):
+            if not self._move_cmd(send, 0.0, "파지(close)", check=check, initial_status=s0):
                 raise RuntimeError("그리퍼 닫힘 명령/시작 확인 실패 — 상승하지 않습니다")
             settled, s = self._wait_settle(jam_protect=False,
                                            min_wait_s=self.close_min_wait_s, check=check)
+            if metrics is not None:
+                metrics['after'] = self._close_status_snapshot(s)
             if not settled or s is None or s.fault or not s.enabled or s.initialized:
                 raise RuntimeError(f"그리퍼 닫힘 안정화 실패 — 상승하지 않습니다 "
                                    f"[{self._fmt_status(s)}]")
@@ -686,8 +824,12 @@ class GripperCtl:
             if pos >= p0 + 5.0:
                 raise RuntimeError(f"close가 열림 방향으로 동작 ({p0:.1f}→{pos:.1f}%) — "
                                    "펌웨어 방향 손상. 버튼(I) 초기화 필요")
+            record('settled', finger_pos_pct=pos)
             return pos > self.grip_success_min_pct, round(pos, 1)
-        except BaseException:
+        except BaseException as failure:
+            record('failed', exception_type=type(failure).__name__, message=str(failure))
+            if metrics is not None and metrics['status_samples']:
+                metrics.setdefault('after', dict(metrics['status_samples'][-1]))
             # Stop squeezing after an interrupted/failed close. Successful
             # contact keeps firmware force-hold active for the subsequent lift.
             try:
@@ -695,16 +837,22 @@ class GripperCtl:
             except Exception as exc:
                 print(f"경고: 닫힘 실패 후 그리퍼 정지 실패 ({exc})")
             raise
+        finally:
+            self._close_metrics = previous_metrics
 
     def status(self):
         return self._read_status()
 
     def stop(self):
         """Interrupt finger motion/force control without commanding an opening."""
+        self._pending_pre_open = None
         return self.g.stop()
 
     def disconnect(self):
-        self.g.disconnect()
+        try:
+            self.cancel_pre_open()
+        finally:
+            self.g.disconnect()
 
     def __enter__(self):
         return self.connect()

@@ -29,7 +29,7 @@ def test_shared_pipeline_uses_masked_input_and_preserves_opening(tmp_path):
     rgb, depth, K, arr = frame()
     detector = Mock(last_inference_ms=12.5)
     detector.detect.return_value = import_grasp_group()(arr)
-    cfg = load_config('configs/benchmark.yaml')
+    cfg = load_config('configs/base.yaml')
     cfg['postprocess']['collision']['enabled'] = False
     result = detect_frame(detector, rgb, depth, K, cfg, [1, 1, 3, 3])
     assert result.counts == {'detected': 3, 'score_ok': 3, 'width_ok': 2,
@@ -51,7 +51,7 @@ def test_no_roi_retains_full_frame_input_and_candidates_after_shared_filters():
     rgb, depth, K, arr = frame()
     detector = Mock(last_inference_ms=12.5)
     detector.detect.return_value = import_grasp_group()(arr)
-    cfg = load_config('configs/benchmark.yaml')
+    cfg = load_config('configs/base.yaml')
     cfg['postprocess']['collision']['enabled'] = False
     result = detect_frame(detector, rgb, depth, K, cfg, roi=None)
     np.testing.assert_array_equal(detector.detect.call_args.args[1], depth)
@@ -78,7 +78,7 @@ def test_malformed_detector_output_cannot_reach_shared_filters(invalid):
 
 def test_common_execution_enables_collision_for_both_methods(monkeypatch):
     _, depth, K, arr = frame()
-    cfg = load_config('configs/benchmark.yaml')
+    cfg = load_config('configs/base.yaml')
     # Reaching backproject proves the legacy FoundGrasp bypass is disabled.
     sentinel = Mock(side_effect=RuntimeError('shared CD reached'))
     monkeypatch.setattr(postprocess, 'backproject', sentinel)
@@ -86,19 +86,20 @@ def test_common_execution_enables_collision_for_both_methods(monkeypatch):
         cfg['detector']['name'] = name
         with pytest.raises(RuntimeError, match='shared CD reached'):
             postprocess.shared_filter(import_grasp_group()(arr.copy()), depth, K, cfg)
-        assert postprocess.open_width_m(.06, cfg) == pytest.approx(
-            .06 if name == 'foundgrasp' else .072)
+        assert postprocess.open_width_m(.06, cfg) == pytest.approx(.072)
     assert sentinel.call_count == 4
 
 
-def test_manifest_records_effective_settings_and_content_hash(tmp_path):
+@pytest.mark.parametrize('name', ['foundgrasp', 'anygrasp'])
+def test_manifest_records_effective_settings_and_content_hash(tmp_path, name):
     checkpoint = tmp_path / 'weights'
     checkpoint.write_bytes(b'weights')
-    cfg = load_config('configs/benchmark.yaml')
-    cfg['detector']['anygrasp']['args'] = ['--checkpoint', str(checkpoint)]
+    cfg = load_config(overrides=[f'detector.name={name}'])
+    cfg['detector'][name] = {'checkpoint': str(checkpoint)}
     write_manifest(cfg, tmp_path / 'manifest.json')
     info = json.loads((tmp_path / 'manifest.json').read_text())
     assert info['config']['postprocess']['protocol'] == 'common'
     assert len(info['checkpoint_sha256']) == 64
     assert info['width_semantics'] == 'required_opening_m'
+    assert info['execution_open_multiplier'] == 1.2
     assert 'efg/perception.py' in info['source_sha256']

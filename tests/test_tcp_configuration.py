@@ -129,16 +129,90 @@ def test_failed_ack_or_readback_keeps_previous_wrapper_frame(scene, failure):
         assert 2 <= s.clock[0] < 2.1
 
 
-def test_connect_applies_tcp_before_payload_without_motion(monkeypatch):
+def test_rejected_tcp_command_reports_new_controller_and_servo_fault(scene):
+    s = scene
+    def reject(*args, **kwargs):
+        s.arm.get_err_warn_code.return_value = 0, [12, 0]
+        s.arm.get_state.return_value = 0, 4
+        return 1
+    s.arm.set_tcp_offset.side_effect = reject
+    s.arm.get_servo_debug_msg.return_value = 1, [
+        {"servo_id": 2, "status": 1, "code": 34, "title": "Motor Overload"}]
+    with pytest.raises(RuntimeError, match=r"code=1.*state=4.*C12.*S34 모터 과부하"):
+        s.robot.configure_tcp_offset([0, 0, 203, 0, 0, 0])
+    assert s.robot.tcp_offset == s.old
+    assert s.arm.set_tcp_offset.call_count == 1
+    assert_no_motion(s.arm)
+
+
+def test_rejected_tcp_preserves_ack_when_diagnostic_read_fails(scene):
+    s = scene
+    def reject(*args, **kwargs):
+        s.arm.get_err_warn_code.side_effect = OSError("disconnected")
+        s.arm.get_state.side_effect = OSError("disconnected")
+        return 1
+    s.arm.set_tcp_offset.side_effect = reject
+    with pytest.raises(RuntimeError, match="code=1.*조회 실패"):
+        s.robot.configure_tcp_offset([0, 0, 203, 0, 0, 0])
+    assert s.robot.tcp_offset == s.old
+    assert_no_motion(s.arm)
+
+
+@pytest.mark.parametrize('state', [2, 4])
+def test_collision_sensitivity_waits_for_report_without_activating(scene, state, capsys):
+    s = scene
+    s.arm.get_state.return_value = 0, state
+    report = PropertyMock(side_effect=[3, 3, 1])
+    type(s.arm).collision_sensitivity = report
+    s.arm.core.set_collis_sens.return_value = [0]
+    s.robot.configure_collision_sensitivity(1)
+    s.arm.core.set_collis_sens.assert_called_once_with(1)
+    assert s.clock[0] == pytest.approx(.02)
+    assert '이전 3 → 보고 1' in capsys.readouterr().out
+    s.arm.set_collision_sensitivity.assert_not_called()
+    assert_no_motion(s.arm)
+
+
+@pytest.mark.parametrize('failure', ['rejected', 'stale', 'fault_after_set', 'queue'])
+def test_sensitivity_failure_prevents_activation(scene, failure):
+    s = scene
+    type(s.arm).collision_sensitivity = PropertyMock(return_value=3)
+    s.arm.core.set_collis_sens.return_value = [0]
+    if failure == 'rejected':
+        s.arm.core.set_collis_sens.return_value = [10]
+    elif failure == 'fault_after_set':
+        def set_then_fault(value):
+            s.arm.get_err_warn_code.return_value = 0, [31, 0]
+            return [0]
+        s.arm.core.set_collis_sens.side_effect = set_then_fault
+    elif failure == 'queue':
+        s.arm.get_cmdnum.return_value = 0, 1
+    with pytest.raises(RuntimeError):
+        s.robot.configure_collision_sensitivity(1)
+    assert s.arm.core.set_collis_sens.call_count == (0 if failure == 'queue' else 1)
+    s.arm.set_collision_sensitivity.assert_not_called()
+    assert_no_motion(s.arm)
+
+
+def test_matching_sensitivity_needs_no_command(scene):
+    type(scene.arm).collision_sensitivity = PropertyMock(return_value=1)
+    scene.robot.configure_collision_sensitivity(1)
+    scene.arm.core.set_collis_sens.assert_not_called()
+    assert_no_motion(scene.arm)
+
+
+def test_connect_applies_tcp_and_sensitivity_before_payload_without_motion(monkeypatch):
     robot = Mock()
     factory = Mock(return_value=robot)
     monkeypatch.setattr(motion, "XArm7", factory)
     offset = [0, 0, 203, 0, 0, 0]
-    cfg = {"robot": {"ip": "test", "tcp_offset_mm_deg": offset,
+    cfg = {"robot": {"ip": "test", "tcp_offset_mm_deg": offset, "collision_sensitivity": 1,
                      "tcp_payload": {"weight_kg": 1.9, "com_mm": [7, 1, 48]}}}
     assert motion.connect_robot(cfg) is robot
-    assert [call[0] for call in robot.mock_calls] == ["configure_tcp_offset", "set_payload"]
+    assert [call[0] for call in robot.mock_calls] == ["configure_tcp_offset",
+                                                   "configure_collision_sensitivity", "set_payload"]
     robot.configure_tcp_offset.assert_called_once_with(offset)
+    robot.configure_collision_sensitivity.assert_called_once_with(1)
     robot.disconnect.assert_not_called()
 
 

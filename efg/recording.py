@@ -100,8 +100,7 @@ def write_manifest(cfg, path, detector=None):
         'checkpoint': str(checkpoint) if checkpoint else None,
         'checkpoint_sha256': file_digest(checkpoint) if checkpoint and checkpoint.is_file() else None,
         'width_semantics': 'required_opening_m' if name in ('foundgrasp', 'anygrasp', 'gfla') else 'raw_width_m',
-        'execution_open_multiplier': (1.0 if name == 'foundgrasp' else
-                                      cfg['postprocess'].get('open_multiplier', 1.2)),
+        'execution_open_multiplier': cfg['postprocess'].get('open_multiplier', 1.2),
         'additional_detector_input': ({'T_base_cam': 'capture-time camera optical frame to robot base',
                                       'assumption': 'table frame equals robot base'} if name == 'gfla' else {}),
         'timing_boundary': 'detect_ms includes IPC; inference_ms is worker preprocessing+SDK+decode+native filters, excluding IPC/shared filters',

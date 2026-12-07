@@ -10,6 +10,7 @@ import time
 import numpy as np
 
 from .camera import CameraError, D435
+from .process_lifetime import bind_to_parent, require_main_thread, ignore_terminal_interrupt
 
 
 def _arrays(buffers, height, width):
@@ -35,6 +36,8 @@ def _capture(cfg, live, buffers, lock, updated, sequence, stop, quit_flag,
                 pass
 
     try:
+        ignore_terminal_interrupt()
+        bind_to_parent(mp.parent_process().pid)
         # 이 프로세스는 torch/Open3D/Rerun을 import하지 않는다.
         cam = camera_factory(cfg)
         c = cfg["camera"]
@@ -117,6 +120,7 @@ class ProcessCameraStream:
     def start(self):
         if self._started or self._closed:
             raise CameraError("카메라 프로세스는 재시작할 수 없습니다")
+        require_main_thread()
         self._process.start()
         self._started = True
         self._error_sender.close()

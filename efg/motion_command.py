@@ -6,6 +6,9 @@ certify external obstacle clearance or the complete blended swept trajectory.
 from dataclasses import dataclass, replace
 import math
 from numbers import Integral
+import time
+
+from .motion_evidence import record_native_command
 
 
 class PlanRejected(RuntimeError):
@@ -14,6 +17,10 @@ class PlanRejected(RuntimeError):
     Callers may select another candidate. This must never wrap transport errors,
     physical controller faults, user stops or camera failures.
     """
+
+
+class MotionCancelled(RuntimeError):
+    """User-requested cancellation; stop motion and preserve its identity."""
 
 
 class MotionCheckError(RuntimeError):
@@ -88,13 +95,78 @@ class MotionCommand:
         # Do not inherit the SDK's shared timing cache from a previous command.
         kwargs = dict(speed=self.speed, mvacc=self.acceleration, mvtime=0, radius=self.radius,
                       wait=False, only_check_type=only_check_type)
-        if self.kind == 'cartesian':
-            return arm.set_position(*self.target, is_radian=True, **kwargs)
-        return arm.set_servo_angle(angle=list(self.target), is_radian=False, **kwargs)
+        started = time.monotonic()
+        code, error = None, None
+        try:
+            if self.kind == 'cartesian':
+                code = arm.set_position(*self.target, is_radian=True, **kwargs)
+            else:
+                code = arm.set_servo_angle(angle=list(self.target), is_radian=False, **kwargs)
+            return code
+        except BaseException as exc:
+            error = f'{type(exc).__name__}: {exc}'
+            raise
+        finally:
+            record_native_command(arm, self, only_check_type, started, code, error)
+
+
+def cartesian_phases(commands):
+    """Indices of connected Cartesian commands with the same speed units.
+
+    A negative outgoing radius ends a phase. A joint command also separates
+    these groups: its degree-based limits must never be compared to mm/s.
+    """
+    groups, group = [], []
+    for index, command in enumerate(commands):
+        if command.kind != 'cartesian':
+            if group:
+                groups.append(tuple(group))
+                group = []
+            continue
+        group.append(index)
+        if command.radius < 0:
+            groups.append(tuple(group))
+            group = []
+    if group:
+        groups.append(tuple(group))
+    return tuple(groups)
+
+
+def common_cartesian_limits(commands):
+    """Compile one conservative speed/acceleration pair per connected phase.
+
+    Saved controller reports do not support interpreting unequal successor
+    limits as actual segment limits. Equal arguments remove that ambiguity
+    without relying on undocumented first/last-command precedence. The native
+    checks and actual fault monitoring remain necessary.
+    """
+    commands = tuple(commands)
+    result = list(commands)
+    for indices in cartesian_phases(commands):
+        speed = min(commands[i].speed for i in indices)
+        acceleration = min(commands[i].acceleration for i in indices)
+        for i in indices:
+            result[i] = replace(commands[i], speed=speed, acceleration=acceleration)
+    return tuple(result)
+
+
+def require_common_cartesian_limits(commands):
+    """Reject stale/uncompiled plans before any execution or native check."""
+    commands = tuple(commands)
+    for indices in cartesian_phases(commands):
+        first = commands[indices[0]]
+        if any(not math.isclose(commands[i].speed, first.speed, rel_tol=1e-9)
+               or not math.isclose(commands[i].acceleration, first.acceleration, rel_tol=1e-9)
+               for i in indices[1:]):
+            raise RuntimeError('연속 Cartesian 명령의 속도·가속도가 다릅니다 — 공통 상한으로 재계획 필요')
 
 
 def approach_commands(start, pre, grasp, cfg):
-    """Compile the same rounded approach for whole-cycle checks and execution."""
+    """Keep fast travel and contact approach on independent native profiles.
+
+    Different limits require an exact stop at the existing pre-grasp. Both
+    commands still queue without a host dwell; equal profiles may blend.
+    """
     import numpy as np
     from .se3 import se3_to_xarm_pose
 
@@ -107,12 +179,16 @@ def approach_commands(start, pre, grasp, cfg):
     radius = radius if radius > .01 else -1
     acceleration = float(cfg.get('approach_acc_mm_s2', 500))
     travel_acceleration = float(cfg.get('travel_acc_mm_s2', acceleration))
-    return (
+    commands = (
         MotionCommand('cartesian', tuple(se3_to_xarm_pose(pre)),
                       float(cfg['travel_speed_mm_s']), travel_acceleration, radius, 'pre-grasp'),
         MotionCommand('cartesian', tuple(se3_to_xarm_pose(grasp)),
                       float(cfg['approach_speed_mm_s']), acceleration, -1, '접근'),
     )
+    if (commands[0].speed != commands[1].speed
+            or commands[0].acceleration != commands[1].acceleration):
+        commands = (replace(commands[0], radius=-1), commands[1])
+    return commands
 
 
 def preflight_commands(arm, commands, check=None):
@@ -134,6 +210,7 @@ def preflight_commands(arm, commands, check=None):
     commands = tuple(commands)
     if not commands or not all(isinstance(command, MotionCommand) for command in commands):
         raise ValueError('사전 검사에는 하나 이상의 MotionCommand가 필요합니다')
+    require_common_cartesian_limits(commands)
     for index, command in enumerate(commands):
         if check:
             check()
@@ -150,8 +227,8 @@ def preflight_commands(arm, commands, check=None):
 def preflight_with_retiming(arm, commands, *, check_start, check=None):
     """Bounded command-limit scaling for native overspeed rejections only.
 
-    Positive outgoing radii connect commands into a phase; zero/negative radii
-    end a phase at an exact stop. Retiming scales only the rejected phase, using
+    Nonnegative native radii connect commands into a phase (zero has no arc);
+    negative radii end a phase at an exact stop. Retiming scales only the rejected phase, using
     its original limits (v*s, a*s²), with geometry and blend radii unchanged.
     Every reduction still checks the ENTIRE chain: the native shadow trajectory
     must begin at the actual state, not at an unexecuted intermediate waypoint.
@@ -166,9 +243,12 @@ def preflight_with_retiming(arm, commands, *, check_start, check=None):
     original = tuple(commands)
     if not original or not all(isinstance(command, MotionCommand) for command in original):
         raise ValueError('사전 검사에는 하나 이상의 MotionCommand가 필요합니다')
+    # Return and execute this exact compiled list; never normalize only inside
+    # the check-only call while leaving the caller's executable list unchanged.
+    original = common_cartesian_limits(original)
     phase_for_command = [0]
     for previous in original[:-1]:
-        phase_for_command.append(phase_for_command[-1] + (previous.radius <= 0))
+        phase_for_command.append(phase_for_command[-1] + (previous.radius < 0))
     levels = (1., .8, .6, .5)
     phase_levels = [0] * (phase_for_command[-1] + 1)
     while True:

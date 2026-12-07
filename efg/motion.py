@@ -1,11 +1,14 @@
 """로봇 연결·기본 이동 헬퍼 (robot.XArm7 위의 얇은 계층)."""
+from dataclasses import asdict
 import time
 
 import numpy as np
 
 from .robot import XArm7
 from .console import detail, row
-from .motion_command import MotionCheckError, approach_commands, preflight_with_retiming
+from .motion_evidence import mark_motion_evidence, record_feedback_snapshot
+from .motion_command import (MotionCancelled, MotionCheckError, approach_commands,
+                             preflight_with_retiming, require_common_cartesian_limits)
 from .se3 import inv_se3, pose_delta, se3_to_xarm_pose, xarm_pose_to_se3
 
 
@@ -19,15 +22,17 @@ def _confirm_time(cfg, key):
 
 def approach_blended(robot, T_pre, T_grasp, cfg, check=None, prepare=None, metrics=None,
                      *, commands=None, j7_limits=None):
-    """Queue a rounded pre-grasp and exact-stop grasp; monitor until arrival.
+    """Queue prepared travel and final approach; monitor until grasp arrival.
 
+    Different travel/contact profiles stop at pre-grasp in the controller.
+    No host arrival wait is added there; gripper readiness still gates approach.
     Camera exceptions propagate after stopping the controller (including its
     queued approach). Controller failures return False, without clearing errors.
     """
     started = time.perf_counter()
     width_s = 0.
-    if metrics is not None:
-        metrics.clear()
+    metrics = {} if metrics is None else metrics
+    metrics.clear()
     try:
         confirm_s = _confirm_time(cfg, "approach_confirm_s")
         if check:
@@ -39,6 +44,7 @@ def approach_blended(robot, T_pre, T_grasp, cfg, check=None, prepare=None, metri
         if (len(commands) != 2 or any(command.kind != 'cartesian' for command in commands)
                 or commands[-1].radius != -1):
             raise RuntimeError("접근은 두 Cartesian 명령과 최종 정확 정지가 필요합니다")
+        require_common_cartesian_limits(commands)
         for command, target in zip(commands, (T_pre, T_grasp)):
             distance, angle = pose_delta(xarm_pose_to_se3(command.target), target)
             if distance > 1e-8 or angle > 1e-5:
@@ -46,7 +52,15 @@ def approach_blended(robot, T_pre, T_grasp, cfg, check=None, prepare=None, metri
         for index, command in enumerate(commands):
             if check:
                 check()
+            submission = None
+            if metrics is not None:
+                submission = dict(index=index, command=asdict(command),
+                                  sent_after_s=time.perf_counter() - started,
+                                  return_code=None)
+                metrics.setdefault('submitted_commands', []).append(submission)
             code = command.submit(robot.arm, only_check_type=0)
+            if submission is not None:
+                submission['return_code'] = int(code)
             if code != 0:
                 raise RuntimeError(f"접근 명령 거부 (code={code})")
             if index == 0 and prepare is not None:
@@ -67,6 +81,9 @@ def approach_blended(robot, T_pre, T_grasp, cfg, check=None, prepare=None, metri
             err_code, errors = robot.arm.get_err_warn_code()
             queue_code, pending = robot.arm.get_cmdnum()
             if code or err_code or queue_code or errors[0] or state >= 3:
+                if (err_code == 0 and isinstance(errors, (tuple, list))
+                        and len(errors) == 2 and errors[0]):
+                    capture_motion_fault(robot, '접근', metrics, target=T_grasp)
                 raise RuntimeError(f"접근 중 로봇 오류/정지 (state={state}, error={errors})")
             if j7_limits is not None:
                 joint_code, raw_joints = robot.arm.get_servo_angle(is_radian=False)
@@ -98,10 +115,14 @@ def approach_blended(robot, T_pre, T_grasp, cfg, check=None, prepare=None, metri
             time.sleep(0.02)
         raise RuntimeError("접근 완료 대기 시간 초과/목표 미도달")
     except RuntimeError as exc:
-        robot.stop_motion()
-        # CameraError is a RuntimeError subclass: preserve camera handling.
+        if metrics is not None:
+            metrics['failure_message'] = str(exc)
         from .camera import CameraError
-        if isinstance(exc, CameraError):
+        robot.stop_motion()
+        if not isinstance(exc, (CameraError, MotionCancelled)):
+            capture_motion_fault(robot, '접근', metrics, target=T_grasp, after_stop=True)
+        # CameraError is a RuntimeError subclass: preserve camera handling.
+        if isinstance(exc, (CameraError, MotionCancelled)):
             raise
         print(f"[robot] {exc}")
         return False
@@ -110,22 +131,29 @@ def approach_blended(robot, T_pre, T_grasp, cfg, check=None, prepare=None, metri
         raise
 
 
-def _rise_diagnostics(robot, target):
+def _rise_diagnostics(robot, target, stage="상승", record=None):
     """Best-effort read-only snapshot before our stop request obscures state."""
     for label, read in (
-        ("실측 TCP mm/deg", lambda: robot.arm.get_position(is_radian=False)),
-        ("실측 관절 deg", lambda: robot.arm.get_servo_angle(is_radian=False)),
+        ("제어기 조회 TCP mm/deg", lambda: robot.arm.get_position(is_radian=False)),
+        ("제어기 기준 관절 deg", lambda: robot.arm.get_servo_angle(is_radian=False)),
     ):
         try:
-            print(f"  상승 중단 {label}: {read()}")
+            result = read()
+            print(f"  {stage} 중단 {label}: {result}")
+            if record is not None:
+                # Preserve even malformed replies without making fault logging
+                # fail JSON serialization or obscuring the original stop.
+                record[label] = repr(result)
         except Exception as exc:
-            print(f"  상승 중단 {label} 조회 실패: {exc}")
+            print(f"  {stage} 중단 {label} 조회 실패: {exc}")
+            if record is not None:
+                record[label] = f'조회 실패: {exc}'
     pose = np.asarray(se3_to_xarm_pose(target))
     pose[3:] = np.degrees(pose[3:])
-    print(f"  상승 목표 TCP mm/deg: {np.round(pose, 3).tolist()}")
+    print(f"  {stage} 목표 TCP mm/deg: {np.round(pose, 3).tolist()}")
 
 
-def log_controller_fault(robot, errors):
+def log_controller_fault(robot, errors, record=None):
     """Best-effort diagnostics for a latched fault, before stopping/resetting.
 
     Check-only rejections must not call this: the native detail may describe an
@@ -134,6 +162,10 @@ def log_controller_fault(robot, errors):
     if not errors or errors[0] not in (24, 31):
         return
     fault = errors[0]
+    mark_motion_evidence(robot, 'controller_fault', error=int(fault), warning=int(errors[1]),
+                         source='post_fault_controller_query')
+    if record is not None:
+        record.update(error=int(fault), warning=int(errors[1]))
     if fault == 31:
         print("  C31: 로봇 관절 전류 기반 충돌 감지 · 보호 정지")
     try:
@@ -144,6 +176,10 @@ def log_controller_fault(robot, errors):
         size = 2 if fault == 24 else 3
         if (code == 0 and len(info) >= size
                 and np.isfinite(np.asarray(info[:size], dtype=float)).all()):
+            if record is not None:
+                record['native_fault_info'] = [float(value) for value in info[:size]]
+                record['native_fields'] = (['servo_id', 'speed_deg_s'] if fault == 24 else
+                                           ['servo_id', 'theoretical_tau', 'actual_tau'])
             # Preserve the native ID; do not guess whether it is zero-based.
             if fault == 24:
                 print(f"  C24 상세: controller servo_id={info[0]}, "
@@ -154,18 +190,63 @@ def log_controller_fault(robot, errors):
                       f"actual_tau={float(info[2]):.3f} (SDK 원시값)")
         else:
             print(f"  C{fault} 상세 조회 실패: code={code}, info={info}")
+            if record is not None:
+                record['native_query_error'] = f'code={code}, info={info}'
     except Exception as exc:
         print(f"  C{fault} 상세 조회 실패: {exc}")
+        if record is not None:
+            record['native_query_error'] = str(exc)
+    record_feedback_snapshot(robot, f'post_fault_C{fault}', record=record)
 
 
-def _stopped_transfer_joints(robot, j7_limits, *, label="조인트 이송"):
+def capture_motion_fault(robot, stage, metrics, *, target=None, after_stop=False):
+    """Snapshot a latched fault, or diagnose an unclassified failure after STOP.
+
+    Does not infer contact force, active queued segment, or grasped-object mass.
+    Normal motion incurs no extra controller queries through this helper.
+    """
+    if metrics is not None and metrics.get('fault_snapshot'):
+        return
+    snapshot = dict(stage=stage, after_stop_request=after_stop,
+                    scope='post-fault query; stage is not the active segment',
+                    position_source='Legacy TCP is get_position; legacy joints are controller '
+                                    'reference angles. joint_feedback separately records encoder '
+                                    'angles and their FK when available')
+    if metrics is not None:
+        metrics['fault_snapshot'] = snapshot
+    for key, read in (
+            ('state_reply', robot.arm.get_state),
+            ('pending_reply', robot.arm.get_cmdnum),
+            ('errors_reply', robot.arm.get_err_warn_code),
+            ('tcp_mm_deg_reply', lambda: robot.arm.get_position(is_radian=False)),
+            ('joints_deg_reply', lambda: robot.arm.get_servo_angle(is_radian=False))):
+        try:
+            reply = read()
+            snapshot[key] = repr(reply)
+            if key == 'errors_reply':
+                code, errors = reply
+                if (code == 0 and isinstance(errors, (list, tuple)) and len(errors) == 2
+                        and all(type(value) is int for value in errors)):
+                    snapshot.update(error=errors[0], warning=errors[1])
+                    log_controller_fault(robot, errors, record=snapshot)
+        except Exception as exc:
+            snapshot[key] = f'조회 실패: {exc}'
+    if target is not None:
+        try:
+            snapshot['target_tcp_mm_rad'] = list(se3_to_xarm_pose(target))
+        except Exception as exc:
+            snapshot['target_error'] = str(exc)
+
+
+def _stopped_transfer_joints(robot, j7_limits, *, label="조인트 이송", metrics=None):
     """Require an idle, healthy measured start for the separate joint move."""
     state_code, state = robot.arm.get_state()
     queue_code, pending = robot.arm.get_cmdnum()
     error_code, errors = robot.arm.get_err_warn_code()
     if (state_code or queue_code or error_code or state != 2 or pending != 0
             or errors[0] or robot.arm.mode != 0):
-        log_controller_fault(robot, errors)
+        if error_code == 0 and isinstance(errors, (tuple, list)) and len(errors) == 2 and errors[0]:
+            capture_motion_fault(robot, label, metrics)
         raise RuntimeError(f"{label} 시작 상태 변경 — 이송 미전송 "
                            f"(mode={robot.arm.mode}, state={state}, error={errors}, pending={pending})")
     joints = np.asarray(robot.get_joints_deg(), dtype=float)
@@ -187,10 +268,10 @@ def _prepare_joint_transfer(robot, command, j7_limits, check=None, metrics=None)
     if metrics is not None:
         metrics['failure_stage'] = '조인트 이송 사전 검사'
     try:
-        before = _stopped_transfer_joints(robot, j7_limits).copy()
+        before = _stopped_transfer_joints(robot, j7_limits, metrics=metrics).copy()
 
         def check_start():
-            actual = _stopped_transfer_joints(robot, j7_limits)
+            actual = _stopped_transfer_joints(robot, j7_limits, metrics=metrics)
             if np.max(np.abs(actual - before)) > .5:
                 raise RuntimeError("조인트 이송 사전 검사 중 시작 자세 변경 — 이송 미전송")
 
@@ -219,8 +300,9 @@ def _prepare_joint_transfer(robot, command, j7_limits, check=None, metrics=None)
             metrics['joint_preflight_s'] = time.perf_counter() - started
 
 
-def wait_tcp_stopped(robot, target, timeout_s, check=None, confirm_s=.2, j7_limits=None):
-    """Barrier between Cartesian and joint motion: no later command is queued."""
+def wait_tcp_stopped(robot, target, timeout_s, check=None, confirm_s=.2, j7_limits=None,
+                     *, stage="상승", successor="조인트 이송", metrics=None):
+    """Require measured arrival and a healthy empty queue before a new phase."""
     confirm_s = _confirm_time({"confirm_s": confirm_s}, "confirm_s")
     deadline = time.monotonic() + timeout_s
     settled_since = None
@@ -231,24 +313,28 @@ def wait_tcp_stopped(robot, target, timeout_s, check=None, confirm_s=.2, j7_limi
         err_code, errors = robot.arm.get_err_warn_code()
         queue_code, pending = robot.arm.get_cmdnum()
         if code or err_code or queue_code or errors[0] or state >= 3:
-            log_controller_fault(robot, errors)
-            _rise_diagnostics(robot, target)
-            raise RuntimeError(f"상승 정지 확인 실패 — 조인트 이송 미전송 "
+            snapshot = {} if metrics is None else metrics.setdefault('fault_snapshot', {})
+            snapshot.update(stage=stage, state=state, pending=pending,
+                            read_codes=[code, err_code, queue_code],
+                            scope='post-fault query; stage is the awaited endpoint, not the active segment')
+            log_controller_fault(robot, errors, record=snapshot)
+            _rise_diagnostics(robot, target, stage, record=snapshot)
+            raise RuntimeError(f"{stage} 정지 확인 실패 — {successor} 미전송 "
                                f"(state={state}, error={errors[0]}, warn={errors[1]}, pending={pending})")
         joint_code, raw_joints = robot.arm.get_servo_angle(is_radian=False)
         try:
             joints = np.asarray(raw_joints, dtype=float)
         except (TypeError, ValueError) as exc:
-            _rise_diagnostics(robot, target)
-            raise RuntimeError("상승 중 실제 관절 판독 오류 — 조인트 이송 미전송") from exc
+            _rise_diagnostics(robot, target, stage)
+            raise RuntimeError(f"{stage} 중 실제 관절 판독 오류 — {successor} 미전송") from exc
         if joint_code or joints.shape != (7,) or not np.isfinite(joints).all():
-            _rise_diagnostics(robot, target)
-            raise RuntimeError(f"상승 중 실제 관절 판독 오류 — 조인트 이송 미전송 "
+            _rise_diagnostics(robot, target, stage)
+            raise RuntimeError(f"{stage} 중 실제 관절 판독 오류 — {successor} 미전송 "
                                f"(code={joint_code}, joints={raw_joints})")
         if j7_limits is not None and not j7_limits[0] <= joints[6] <= j7_limits[1]:
-            _rise_diagnostics(robot, target)
-            raise RuntimeError(f"상승 중 실측 J7 {joints[6]:.2f}° 제한 "
-                               f"[{j7_limits[0]:g}, {j7_limits[1]:g}]° 초과 — 조인트 이송 미전송")
+            _rise_diagnostics(robot, target, stage)
+            raise RuntimeError(f"{stage} 중 실측 J7 {joints[6]:.2f}° 제한 "
+                               f"[{j7_limits[0]:g}, {j7_limits[1]:g}]° 초과 — {successor} 미전송")
         actual, _ = robot.get_tcp_pose()
         distance, angle = pose_delta(actual, target)
         if state == 2 and pending == 0 and distance <= .002 and angle <= 1:
@@ -260,22 +346,50 @@ def wait_tcp_stopped(robot, target, timeout_s, check=None, confirm_s=.2, j7_limi
         else:
             settled_since = None
         time.sleep(.02)
-    _rise_diagnostics(robot, target)
-    raise RuntimeError("상승 정지/목표 도착 확인 시간 초과 — 조인트 이송 미전송")
+    _rise_diagnostics(robot, target, stage)
+    raise RuntimeError(f"{stage} 정지/목표 도착 확인 시간 초과 — {successor} 미전송")
+
+
+def _check_cartesian_connection(robot, j7_limits, metrics=None):
+    """Read health before queueing a blended successor; never wait for a stop."""
+    state_code, state = robot.arm.get_state()
+    error_code, errors = robot.arm.get_err_warn_code()
+    valid_errors = (isinstance(errors, (list, tuple)) and len(errors) == 2
+                    and all(type(value) is int for value in errors))
+    if (state_code or error_code or state not in (0, 1, 2) or robot.arm.mode != 0
+            or not valid_errors or errors[0]):
+        if valid_errors:
+            snapshot = {} if metrics is None else metrics.setdefault('fault_snapshot', {})
+            snapshot.update(stage='후퇴·상승 연결', state=state)
+            log_controller_fault(robot, errors, record=snapshot)
+        raise RuntimeError('후퇴·상승 연결 상태 오류 — 다음 이동 미전송 '
+                           f'(state={state}, error/warn={errors}, mode={robot.arm.mode})')
+    code, raw = robot.arm.get_servo_angle(is_radian=False)
+    try:
+        joints = np.asarray(raw, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError('후퇴·상승 연결 관절 판독 오류 — 다음 이동 미전송') from exc
+    if code or joints.shape != (7,) or not np.isfinite(joints).all():
+        raise RuntimeError('후퇴·상승 연결 관절 판독 오류 — 다음 이동 미전송')
+    if j7_limits is not None and not j7_limits[0] <= joints[6] <= j7_limits[1]:
+        raise RuntimeError(f'후퇴·상승 연결 J7 {joints[6]:.2f}° 제한 초과 — 다음 이동 미전송')
 
 
 def lift_and_transfer_blended(robot, plan, robot_cfg, drop_cfg, check=None,
                               on_stage=None, metrics=None):
     """Execute exactly the prepared commands, with optional upper blending.
 
-    Continuous plans queue retreat/rise/transfer together and stop only at the
-    release goal. Stopped plans retain the upper arrival barrier, then finalize
+    Cartesian exact-stop waypoints finish before the next phase is queued.
+    Continuous plans blend rise/transfer and stop at the release goal.
+    Stopped plans retain the upper arrival barrier, then finalize
     the unsent joint phase from the measured upper configuration. Only that
     phase is checked afresh against its original ceilings before its first command.
     Neither mode replans or retries a phase after its physical motion starts.
     """
-    if metrics is not None:
-        metrics.clear()
+    # Retain an internal snapshot even when the caller does not request metrics,
+    # so the exception handler does not query an already captured fault twice.
+    metrics = {} if metrics is None else metrics
+    metrics.clear()
     try:
         release_confirm_s = _confirm_time(drop_cfg, "arrival_confirm_s")
         upper_confirm_s = (None if plan.continuous else
@@ -283,25 +397,50 @@ def lift_and_transfer_blended(robot, plan, robot_cfg, drop_cfg, check=None,
         if check:
             check()
         plan.check_start(robot)
-        if (len(plan.commands) < 3 or plan.commands[-1].kind != 'joint'
+        if (len(plan.commands) < 2 or plan.commands[-1].kind not in ('joint', 'cartesian')
                 or any(command.kind != 'cartesian' for command in plan.commands[:-1])):
             raise RuntimeError("이송 명령 목록이 준비되지 않았습니다")
+        require_common_cartesian_limits(plan.commands)
+        cartesian_release = plan.commands[-1].kind == 'cartesian'
+        if cartesian_release and (plan.commands[-1].radius != -1 or not plan.continuous):
+            raise RuntimeError('Cartesian 이송은 상방 연결과 최종 정확 도착이 필요합니다')
         transfer_index = len(plan.commands) - 1
         T_pre, target = plan.pre, plan.upper
-        joints = np.asarray(plan.commands[-1].target, dtype=float)
+        release_tcp = xarm_pose_to_se3(plan.commands[-1].target) if cartesian_release else None
+        joints = None if cartesian_release else np.asarray(plan.commands[-1].target, dtype=float)
         if plan.continuous:
             if on_stage:
                 on_stage("Retreat / rise / transfer")
-            detail(f"복귀 → 상승 통과 (반경 {plan.commands[-2].radius:g}mm) → "
-                   f"이송 {plan.commands[-1].speed:g}°/s · 릴리즈에서 정지")
+            detail(f"{'단일 상승' if plan.single_ascent else '복귀 → 상승'} 통과 "
+                   f"(반경 {plan.commands[-2].radius:g}mm) → "
+                   f"이송 {plan.commands[-1].speed:g}{'mm/s' if cartesian_release else '°/s'} · 릴리즈에서 정지")
         rise_started = time.perf_counter()
         for index, command in enumerate(plan.commands):
             joint_guard = None
+            if 0 < index < transfer_index and plan.commands[index - 1].radius < 0:
+                # An exact-stop retreat must finish before the faster rise is
+                # even queued. Preserve checks/user-stop monitoring while waiting.
+                previous = plan.commands[index - 1]
+                if metrics is not None:
+                    metrics['failure_stage'] = f'{previous.label} 이동'
+                confirmed = wait_tcp_stopped(
+                    robot, xarm_pose_to_se3(previous.target),
+                    float(drop_cfg.get('transfer_timeout_s', 60)), check,
+                    confirm_s=_confirm_time(robot_cfg, 'approach_confirm_s'),
+                    j7_limits=plan.j7_limits, stage=previous.label, successor='상승·이송',
+                    metrics=metrics)
+                if metrics is not None:
+                    metrics.pop('failure_stage', None)
+                    if index == 1:
+                        metrics['retreat_confirm_s'] = confirmed
             if index == transfer_index and not plan.continuous:
+                if metrics is not None:
+                    metrics['failure_stage'] = '상승 이동'
                 upper_confirmed = wait_tcp_stopped(
                     robot, target, float(drop_cfg.get("transfer_timeout_s", 60)), check,
-                    confirm_s=upper_confirm_s, j7_limits=plan.j7_limits)
+                    confirm_s=upper_confirm_s, j7_limits=plan.j7_limits, metrics=metrics)
                 if metrics is not None:
+                    metrics.pop('failure_stage', None)
                     metrics.update(upper_confirm_s=upper_confirmed,
                                    retreat_rise_s=time.perf_counter() - rise_started)
                 if on_stage:
@@ -319,8 +458,25 @@ def lift_and_transfer_blended(robot, plan, robot_cfg, drop_cfg, check=None,
                 check()
             if joint_guard is not None:
                 joint_guard()
+            if (0 < index <= transfer_index and command.kind == 'cartesian'
+                    and plan.commands[index - 1].radius >= 0):
+                if metrics is not None:
+                    metrics['failure_stage'] = '후퇴·상승 연결'
+                _check_cartesian_connection(robot, plan.j7_limits, metrics=metrics)
+                if metrics is not None:
+                    metrics.pop('failure_stage', None)
+            submission = None
+            if metrics is not None:
+                submission = dict(index=index, command=asdict(command),
+                                  sent_after_s=time.perf_counter() - rise_started,
+                                  return_code=None)
+                metrics.setdefault('submitted_commands', []).append(submission)
             code = command.submit(robot.arm, only_check_type=0)
+            if submission is not None:
+                submission['return_code'] = int(code)
             if code:
+                if metrics is not None:
+                    metrics['failure_stage'] = f'{command.label} 명령'
                 raise RuntimeError(f"{command.label} 명령 거부 (code={code})")
         deadline = time.monotonic() + float(drop_cfg.get("transfer_timeout_s", 60))
         settled_since = None
@@ -333,9 +489,13 @@ def lift_and_transfer_blended(robot, plan, robot_cfg, drop_cfg, check=None,
             pose_code, actual = robot.arm.get_servo_angle(is_radian=False)
             if code or err_code or queue_code or pose_code or errors[0] or state >= 3:
                 # Read diagnostics before our STOP request; preserve the original failure.
-                log_controller_fault(robot, errors)
+                snapshot = {} if metrics is None else metrics.setdefault('fault_snapshot', {})
+                snapshot.update(stage='이송', state=state, pending=pending,
+                                joints_reply=repr((pose_code, actual)))
+                log_controller_fault(robot, errors, record=snapshot)
                 try:
                     tcp_code, tcp_pose = robot.arm.get_position(is_radian=False)
+                    snapshot['tcp_mm_deg_reply'] = repr((tcp_code, tcp_pose))
                     print(f"  이송 중단 위치: TCP(code={tcp_code})={tcp_pose}, "
                           f"joints(code={pose_code})={actual}, pending={pending}; "
                           f"pre={np.round(T_pre[:3, 3] * 1000, 1).tolist()}, "
@@ -348,7 +508,12 @@ def lift_and_transfer_blended(robot, plan, robot_cfg, drop_cfg, check=None,
                 raise RuntimeError("이송 중 실제 관절 판독 오류")
             if plan.j7_limits is not None and not plan.j7_limits[0] <= actual[6] <= plan.j7_limits[1]:
                 raise RuntimeError(f"이송 중 실측 J7 {actual[6]:.2f}° 제한 초과")
-            arrived = np.max(np.abs(actual - joints)) <= .5
+            if cartesian_release:
+                tcp, _ = robot.get_tcp_pose()
+                distance, angle = pose_delta(tcp, release_tcp)
+                arrived = distance <= .002 and angle <= 1.
+            else:
+                arrived = np.max(np.abs(actual - joints)) <= .5
             if state == 2 and pending == 0 and arrived:
                 if settled_since is None:
                     settled_since = time.monotonic()
@@ -364,9 +529,15 @@ def lift_and_transfer_blended(robot, plan, robot_cfg, drop_cfg, check=None,
             time.sleep(.02)
         raise RuntimeError("이송 완료 대기 시간 초과/목표 미도달")
     except RuntimeError as exc:
-        robot.stop_motion()
+        if metrics is not None:
+            # Retain the pre-stop error for both CLI delivery logs and console
+            # results. Previously only the broad stage survived this return.
+            metrics['failure_message'] = str(exc)
         from .camera import CameraError
-        if isinstance(exc, CameraError):
+        robot.stop_motion()
+        if not isinstance(exc, (CameraError, MotionCancelled)):
+            capture_motion_fault(robot, '복귀·상승·이송', metrics, after_stop=True)
+        if isinstance(exc, (CameraError, MotionCancelled)):
             raise
         print(f"[robot] {exc}")
         return False
@@ -440,7 +611,7 @@ def recover_unclosed_pick(robot, pick_plan, robot_cfg, check=None,
         return ok
     except RuntimeError as exc:
         from .camera import CameraError
-        if isinstance(exc, CameraError):
+        if isinstance(exc, (CameraError, MotionCancelled)):
             raise
         print(f"[robot] 재선정 복귀 준비 실패: {exc}")
         return False
@@ -452,6 +623,9 @@ def connect_robot(cfg):
         offset = cfg["robot"].get("tcp_offset_mm_deg")
         if offset is not None:
             robot.configure_tcp_offset(offset)
+        sensitivity = cfg['robot'].get('collision_sensitivity')
+        if sensitivity is not None:
+            robot.configure_collision_sensitivity(sensitivity)
         payload = cfg.get("robot", {}).get("tcp_payload") or {}
         if payload.get("weight_kg"):
             robot.set_payload(payload["weight_kg"],

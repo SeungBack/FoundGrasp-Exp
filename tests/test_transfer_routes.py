@@ -82,6 +82,24 @@ def test_disabled_search_preserves_original_three_commands(scene):
     assert found[0].commands == transfer_commands(s.grasp, s.pre, upper, radius, s.cfg, s.drop)
 
 
+def test_first_valid_route_does_not_build_unused_alternatives(scene, monkeypatch):
+    from efg import transfer_plan
+    build = Mock(wraps=transfer_plan.transfer_commands)
+    monkeypatch.setattr(transfer_plan, 'transfer_commands', build)
+    plan = prepare(scene)
+    assert plan.route_name == 'configured'
+    assert build.call_count == 1
+    assert_checks_only(scene)
+
+
+def test_preferred_route_still_validates_search_before_native_checks(scene):
+    preferred = routes(scene)[0]
+    scene.drop['tilt_correction_fractions'] = [0.]
+    with pytest.raises(ValueError, match='tilt_correction_fractions'):
+        prepare(scene, preferred_route=preferred)
+    assert not scene.arm.writes
+
+
 def test_route_family_preserves_clearance_and_delays_rotation_above_pre(scene):
     s = scene
     found = routes(s, allow_symmetry=True)
@@ -131,6 +149,88 @@ def test_geometry_rejection_searches_upright_without_lowering_clearance(scene):
     assert plan.route_name == 'upright'
     assert plan.upper[2, 3] == pytest.approx(nominal_height)
     assert len(s.arm.writes) == 4
+    assert_checks_only(s)
+
+
+@pytest.mark.parametrize('fraction', [.25, .75])
+def test_intermediate_tilt_recovers_route_missed_by_half_and_full_correction(scene, fraction):
+    s = scene
+    upper_z = routes(s)[0].upper[2, 3]
+    allowed_tilt = 24 * (1 - fraction)
+
+    def ik(target):
+        tilt = np.degrees(Rotation.from_matrix(
+            target[:3, :3].T @ s.robot.R_home_tcp).magnitude())
+        if np.isclose(target[2, 3], upper_z) and not np.isclose(tilt, allowed_tilt):
+            return None
+        return s.joints.copy()
+
+    s.robot.flange_ik_joints_deg.side_effect = ik
+    with pytest.raises(PlanRejected):
+        prepare(s)
+    assert not s.arm.writes
+    s.drop['tilt_correction_fractions'] = [.25, .5, .75, 1.]
+    plan = prepare(s)
+    assert plan.route_name == f'tilt_{fraction * 100:g}pct'
+    assert plan.upper[2, 3] == pytest.approx(upper_z)
+    np.testing.assert_allclose(plan.pre, s.pre)
+    guard = xarm_pose_to_se3(plan.commands[1].target)
+    assert guard[2, 3] > s.pre[2, 3]
+    np.testing.assert_allclose(guard[:3, :3], s.pre[:3, :3], atol=1e-10)
+    assert_checks_only(s)
+
+
+def test_ten_mm_height_search_recovers_narrow_feasible_height(scene):
+    s = scene
+    s.lift[2, 3] = .20
+    s.drop.update(min_transfer_height_m=.25, height_search_step_m=.02)
+    s.robot.flange_ik_joints_deg.side_effect = lambda T: (
+        None if T[2, 3] >= .26 - 1e-9 and not np.isclose(T[2, 3], .27)
+        else s.joints.copy())
+    with pytest.raises(PlanRejected):
+        prepare(s)
+    s.drop['height_search_step_m'] = .01
+    plan = prepare(s)
+    assert plan.upper[2, 3] == pytest.approx(.27)
+    assert plan.route_name == 'level_1_configured'
+    assert_checks_only(s)
+
+
+@pytest.mark.parametrize('fractions', [None, '0.5', {'x': .5}, [0], [-.1], [1.1],
+                                        [np.nan], [np.inf], [True], [.5, .5],
+                                        [.1 * n for n in range(1, 10)]])
+def test_invalid_tilt_search_rejected_before_native_commands(scene, fractions):
+    scene.drop['tilt_correction_fractions'] = fractions
+    with pytest.raises(ValueError, match='tilt_correction_fractions'):
+        prepare(scene)
+    assert not scene.arm.writes
+
+
+def test_ik_cache_reuses_shared_geometry_but_keeps_checks_and_joint_samples(scene):
+    s = scene
+    route = routes(s)[0]
+    cache, first, second = {}, [], []
+    check = Mock()
+    assert route_path_error(s.robot, route, s.cfg, (-89, 90), check=check,
+                            joint_samples=first, ik_cache=cache) is None
+    count, checks = s.robot.flange_ik_joints_deg.call_count, check.call_count
+    assert count > 3
+    assert route_path_error(s.robot, route, s.cfg, (-89, 90), check=check,
+                            joint_samples=second, ik_cache=cache) is None
+    assert s.robot.flange_ik_joints_deg.call_count == count
+    assert check.call_count == checks * 2
+    np.testing.assert_array_equal(first, second)
+    # A narrower constraint cannot reuse an entry checked against the old one.
+    assert 'J7' in route_path_error(s.robot, route, s.cfg, (-10, 10), ik_cache=cache)
+
+
+def test_ik_cache_is_not_reused_for_a_new_measured_grasp(scene):
+    s = scene
+    prepare(s)
+    s.robot.flange_ik_joints_deg.side_effect = lambda T: (
+        None if T[2, 3] > s.pre[2, 3] + .01 else s.joints.copy())
+    with pytest.raises(PlanRejected):
+        prepare(s)
     assert_checks_only(s)
 
 

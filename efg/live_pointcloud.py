@@ -100,22 +100,25 @@ class LivePointCloudStream:
                 self._registered = False
             raise
 
-    def _unavailable(self, message):
+    def _unavailable(self, message, *, detail=None):
         if self._stop.is_set():
             return
         if self._visible:
             self.viz.clear_live_clouds()
             self._visible = False
-        if message != self._last_error:
-            self.viz.log_text(f"라이브 점군 갱신 대기: {message}", level="WARN")
-            self._last_error = message
+        error_key = detail if detail is not None else message
+        if error_key != self._last_error:
+            if detail is not None:
+                print(f"라이브 점군 갱신 대기: {detail}", flush=True)
+            self.viz.log_text(f"Live point cloud unavailable: {message}", level="WARN")
+            self._last_error = error_key
 
     def _tick(self, now):
         if self._stop.is_set():
             return
         if not self.robot.arm.connected:
             self._pending = None
-            self._unavailable("로봇 연결 끊김")
+            self._unavailable("robot disconnected")
             return
         if self._pending is None and now >= self._next_sample:
             self._next_sample = now + 1. / self.hz
@@ -142,7 +145,7 @@ class LivePointCloudStream:
                     self._last_error = None
                     self._pending = None
         if now - self._last_logged_at > MAX_FRAME_AGE_S:
-            self._unavailable("최신 카메라 프레임과 로봇 자세 보고의 시각을 맞출 수 없음")
+            self._unavailable("camera frame and robot pose timestamps cannot be aligned")
 
     def _run(self):
         while not self._stop.is_set():
@@ -151,7 +154,8 @@ class LivePointCloudStream:
             except Exception as exc:
                 self._pending = None
                 try:
-                    self._unavailable(f"{type(exc).__name__}: {exc}")
+                    self._unavailable(f"{type(exc).__name__}; see terminal for details.",
+                                      detail=f"{type(exc).__name__}: {exc}")
                 except Exception:
                     pass  # Rendering failure must not affect robot control.
             self._stop.wait(min(.05, 1. / self.hz))

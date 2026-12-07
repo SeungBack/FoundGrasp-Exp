@@ -1,7 +1,7 @@
 """FoundGrasp 독립 grasp_detector.detect()를 직접 사용하는 어댑터.
 
 원본의 폭 보정, GPU collision/refiner 분기, grasp NMS 및 top-50을 유지한다.
-실행 계층에서는 하드웨어 폭 한계·ROI·IK를 검사하고 폭 마진을 다시 곱하지 않는다.
+실행 계층에서는 최종 출력 폭에 공통 개방 마진을 적용하고 폭 한계·ROI·IK를 검사한다.
 """
 import os
 import sys

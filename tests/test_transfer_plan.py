@@ -149,7 +149,7 @@ def test_valid_endpoints_do_not_allow_an_invalid_intermediate_rise(scene):
         return None if .200 < target[2, 3] < .300 else scene.joints.copy()
 
     scene.robot.flange_ik_joints_deg.side_effect = ik
-    with pytest.raises(RuntimeError, match="IK 불가.*상승 경로"):
+    with pytest.raises(RuntimeError, match="IK 불가.*경로.*z="):
         prepare(scene)
 
     targets = [call.args[0] for call in scene.robot.flange_ik_joints_deg.call_args_list]
@@ -276,7 +276,8 @@ def test_unsettled_or_unreadable_controller_cannot_validate_plan(scene, stage, m
 
 def test_motion_started_during_preparation_invalidates_completed_ik_plan(scene):
     # A stationary entry snapshot alone cannot authorize executing the plan.
-    scene.robot.arm.get_state.side_effect = [(0, 2), (0, 1)]
+    # Entry and the per-route cache guard pass; movement starts during IK.
+    scene.robot.arm.get_state.side_effect = [(0, 2), (0, 2), (0, 1)]
     with pytest.raises(RuntimeError, match="상승 계획.*정지"):
         prepare(scene)
     assert scene.robot.flange_ik_joints_deg.call_count >= 2

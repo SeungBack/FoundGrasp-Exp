@@ -40,17 +40,18 @@ def test_sdk_width_is_preserved_and_execution_margin_applied_once():
     assert open_width_m(out[0, 1], cfg) == pytest.approx(.072)
 
 
-@pytest.mark.parametrize('profile', ['configs/default.yaml', 'configs/benchmark.yaml'])
-def test_execution_width_policy_in_both_profiles(profile):
+@pytest.mark.parametrize('name', ['foundgrasp', 'anygrasp', 'rngnet', 'gfla', 'economicgrasp', 'hggd'])
+def test_execution_width_policy_for_every_detector(name):
     from efg.config import load_config
-    cfg = load_config(profile)
-    cfg['detector']['name'] = 'anygrasp'
+    cfg = load_config()
+    cfg['detector']['name'] = name
     assert open_width_m(.06, cfg) == pytest.approx(.072)
-    assert open_width_m(.09, cfg) == pytest.approx(.1)
+    assert open_width_m(.09, cfg) == pytest.approx(.108)
+    assert open_width_m(.1, cfg) == pytest.approx(.12)
+    cfg['gripper']['stroke_mm'] = 110.
+    assert open_width_m(.1, cfg) == pytest.approx(.11)
     cfg['postprocess']['open_multiplier'] = 1.1
     assert open_width_m(.06, cfg) == pytest.approx(.066)
-    cfg['detector']['name'] = 'foundgrasp'
-    assert open_width_m(.06, cfg) == pytest.approx(.06)
 
 
 def test_license_layout_is_private_and_source_checkout_unchanged(tmp_path):

@@ -3,7 +3,7 @@
 
 물체 박스를 비운 상태에서 실행 — 스캔 자세(홈)로 이동해 여러 프레임의 depth
 중앙값으로 ROI 영역을 base 좌표 2.5D 높이맵(셀별 최고 표면 z)으로 변환해
-저장한다. 실행 시 floor_limit.enabled: true 면 이 맵 기준으로 그리퍼가 박스
+저장한다. 실행 시 floor_limit.enabled: true, source: map이면 이 맵 기준으로 그리퍼가 박스
 바닥·벽 아래로 내려가지 않도록 삽입량을 제한한다. 경사진 벽도 셀별 최고 z로
 보수적으로 반영된다.
 
@@ -107,8 +107,8 @@ def main():
     np.savez_compressed(out, z=grid.astype(np.float32), x0=x0, y0=y0,
                         cell=CELL_M, roi=np.array(roi))
     print(f"저장됨: {out}")
-    print("설정에서 floor_limit.enabled: true 로 활성화하세요 "
-          "(또는 run.py --set floor_limit.enabled=true).")
+    print("설정에서 floor_limit.enabled: true, source: map으로 활성화하세요 "
+          "(또는 run.py --set floor_limit.enabled=true --set floor_limit.source=map).")
 
 
 if __name__ == "__main__":

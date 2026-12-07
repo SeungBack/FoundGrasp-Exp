@@ -1,5 +1,6 @@
 """실제 spawn/IPC로 SDK 멈춤·비정상 종료를 모의한다. 하드웨어는 사용하지 않는다."""
 import os
+import signal
 import time
 
 import numpy as np
@@ -76,6 +77,19 @@ def test_latest_frame_has_consistent_owned_buffers(make_stream):
     assert not stream.forced_shutdown
     with pytest.raises(CameraError):
         stream.snapshot()
+
+
+def test_terminal_sigint_does_not_become_camera_failure(make_stream):
+    stream = make_stream()
+    before = stream.snapshot()[0]
+    os.kill(stream._process.pid, signal.SIGINT)  # Only this fixture's camera.
+    for _ in range(3):
+        after = stream.snapshot(fresh=True)[0]
+        stream.raise_if_failed()
+    assert not np.array_equal(before, after)
+    stream.stop()
+    assert stream._process.exitcode == 0
+    assert not stream.forced_shutdown
 
 
 def test_startup_exception_reaches_parent(make_stream):

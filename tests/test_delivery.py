@@ -380,6 +380,21 @@ def test_earlier_unit_unavailable_does_not_poison_accepted_window(tmp_path):
     assert samples[0]['invalid_reason'] == 'unit_unavailable'
 
 
+def test_transient_resolution_change_waits_for_a_consistent_window(tmp_path):
+    baseline = [report(100)] + stable(1000, exponent=-1)
+    post = [report(120)] + stable(1200, exponent=-1)
+    with pilot(tmp_path, [baseline, post]) as p:
+        before = p.begin()
+        execute(p)
+        result = p.finish('success')
+        assert before['samples'] == result['post']['samples'] == 3
+        assert before['exponent'] == result['post']['exponent'] == -1
+        assert result['delivery_detected'] is True
+        assert result['delta_g'] == 20
+    samples = [r for r in records(tmp_path / 'scale_samples.jsonl') if r['type'] == 'sample']
+    assert len(samples) == 8  # Discarded-window reports remain in the raw evidence.
+
+
 def test_retransmissions_are_one_attempt_and_acknowledgement_never_demotes(tmp_path):
     with pilot(tmp_path, [stable(100), stable(120)]) as p:
         p.begin()

@@ -3,14 +3,17 @@
   홈(스캔 자세) → 캡처 → 검출(detector.name) → 공유 후처리(폭 한계·충돌필터·정렬)
   → ROI 필터 → 선정(순위 순, IK·J7·카메라 상향·하강 제한)
   → pre-grasp 이동 중 그리퍼 폭 조절 → 완료 확인 → 접근 → 파지
-  → 이송: 복귀·상승 → 정지·이송 검사 → 조인트 이송 → 릴리즈 정지 확인 → 놓기 → 반복
+  → 이송: Cartesian 연결 또는 상방 정지 후 조인트 이송 → 릴리즈 정지 확인 → 놓기 → 반복
   → 실패: pre-grasp 복귀 → 홈 → 재스캔 (직전 실패 지점 반경 제외)
   ROI 내 후보 0개 → 대기, 사용자 입력(Enter 재개 / q 종료).
   제어된 종료(Ctrl+C 1회·q·취소) 시 홈 복귀. 이동 실패 abort는 그 자리 정지.
 
 입력·검출·공유 필터는 perception.detect_frame으로 오프라인 검사와 공유한다.
-기본 운용은 기존 FoundGrasp 독립 경로, 공통 비교 설정은 configs/benchmark.yaml.
+기본 검출기는 FoundGrasp이며 공통 실행 설정은 configs/base.yaml.
 """
+from dataclasses import asdict
+import json
+import re
 import select
 import signal
 import sys
@@ -26,13 +29,19 @@ from .config import get, require
 from . import console
 from .detectors import build_detector
 from .delivery import DeliveryPilot
-from .delivery_async import ScaleMeasurementWorker
-from .floor import FloorMap, clamp_to_floor
+from .delivery_async import ScaleMeasurementCancelled, ScaleMeasurementWorker
+from .floor import load_floor_surface, clamp_to_floor
+from .execution_geometry import ExecutionScene, FingerGeometry
+from .escape_geometry import inspect_axis_extension
 from .motion import (connect_robot, go_home, move_tcp, approach_blended,
-                     lift_and_transfer_blended, log_controller_fault, recover_unclosed_pick)
-from .motion_command import PlanRejected
+                     lift_and_transfer_blended, log_controller_fault, recover_unclosed_pick,
+                     capture_motion_fault)
+from .motion_command import MotionCancelled, PlanRejected
+from .motion_evidence import (begin_motion_evidence, mark_motion_evidence,
+                              snapshot_motion_evidence, record_feedback_snapshot)
 from .pick_plan import prepare_pick
-from .transfer_plan import prepare_transfer, transfer_waypoint, _require_stopped
+from .transfer_plan import (prepare_transfer, transfer_waypoint, _require_stopped,
+                            cartesian_transfer_radius)
 from .payload import load_payload_check
 from .perception import detect_frame, infer_grasps
 from .postprocess import mask_depth_to_roi, uses_standalone_foundgrasp
@@ -49,8 +58,30 @@ from .viz_rerun import RerunViz
 GRIPPER_OPEN_TIMEOUT_S = 15.0  # pre-open 병행 실행 대기 한도
 
 
-class _PlanningStopped(RuntimeError):
-    """A user stop while the arm is still at the scan pose."""
+class _PlanningStopped(MotionCancelled):
+    """Known cancellation, preserved through motion stop and worker cleanup."""
+
+
+class _DeliveryReviewRequired(RuntimeError):
+    """Completed scale measurements need an operator's delivery judgement."""
+
+
+def _confirm_cancelled_motion_stopped(robot):
+    """Read current controller state; never clear a fault or resume motion."""
+    state_code, state = robot.arm.get_state()
+    queue_code, pending = robot.arm.get_cmdnum()
+    error_code, errors = robot.arm.get_err_warn_code()
+    mode = robot.arm.mode
+    if (any(type(value) is not int or value != 0
+            for value in (state_code, queue_code, error_code))
+            or any(type(value) is not int for value in (state, pending, mode))
+            or not isinstance(errors, (tuple, list)) or len(errors) != 2
+            or any(type(value) is not int for value in errors)):
+        raise RuntimeError('로봇 정지 상태 읽기 실패')
+    if state not in (2, 4) or pending != 0 or mode != 0 or errors[0] != 0 or errors[1] not in (0, 14):
+        raise RuntimeError(f'로봇 정지 상태 미확인: state={state}, pending={pending}, '
+                           f'mode={mode}, error={errors[0]}, warning={errors[1]}')
+    return f'로봇 정지 확인: state={state}, pending={pending}, mode={mode}'
 
 
 def _read_input(prompt, stream=None):
@@ -102,6 +133,21 @@ def wait_to_rescan(stream, stop, cfg, auto, message):
     return not (stop.requested or stream.quit_requested)
 
 
+def _abort_detail(robot, reason):
+    """Attach the latched controller error to the console's stop reason."""
+    try:
+        code, errors = robot.arm.get_err_warn_code()
+        if (code == 0 and isinstance(errors, (tuple, list)) and len(errors) == 2
+                and type(errors[0]) is int and errors[0] > 0):
+            detail = f"로봇 오류 {errors[0]}"
+            if errors[0] == 31:
+                detail += " · C31 충돌 감지에 따른 보호 정지"
+            return f"{reason} · {detail}"
+    except Exception:
+        pass  # A diagnostic read must not replace the original abort reason.
+    return reason
+
+
 def _payload_verdict(robot, payload):
     """릴리즈 직전 페이로드 확인. 반환 (물체 있음 여부, 출력용 문구).
 
@@ -124,7 +170,7 @@ def _payload_verdict(robot, payload):
 def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
                    grip_check=True, stream=None, viz=None, stop=None, timing=None,
                    on_close_command=None, before_close=None, check_observation=None,
-                   on_phase=None):
+                   on_phase=None, planning_failure=None, on_motion=None, escape_scene=None):
     """파지 → 릴리즈. 반환: ("success"|"fail"|"abort", 사유).
 
     fail: 파지 실패 (pre-grasp 복귀 완료 또는 릴리즈 자세, 재시도 가능).
@@ -132,12 +178,14 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
     grip_check=False: 판정으로 분기하지 않고 이송한다. 핑거 위치는 상세 출력에서 확인.
     """
     def phase(name):
+        mark_motion_evidence(robot, 'phase', name=name)
         if on_phase is not None:
             on_phase(name)
         if timing is not None:
             labels = {
                 "Pre-grasp / adjusting width / approach": "접근(폭 조절 병행)",
                 "Closing gripper": "파지 닫힘",
+                "Waiting for baseline": "닫기 전 저울 대기",
                 "Retreat / rise / stop / transfer": "복귀·상승",
                 "Retreat / rise / transfer": "복귀·상승·이송",
                 "Joint transfer": "조인트 이송",
@@ -191,7 +239,7 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
             if stream is not None:
                 stream.raise_if_failed()
             if stop is not None and stop.requested:
-                raise RuntimeError("사용자 정지 요청")
+                raise _PlanningStopped("사용자 정지 요청")
             if check_observation is not None:
                 check_observation()
 
@@ -206,7 +254,8 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
             if (state_code or error_code or state not in (0, 1, 2)
                     or not isinstance(errors, (tuple, list)) or not errors or errors[0]
                     or robot.arm.mode != 0):
-                log_controller_fault(robot, errors)
+                if error_code == 0 and isinstance(errors, (tuple, list)) and len(errors) == 2 and errors[0]:
+                    capture_motion_fault(robot, '접근 중 폭 조절', approach_metrics)
                 raise RuntimeError(f"접근 중 폭 조절: 로봇 오류/정지 "
                                    f"(state={state}, error={errors}, mode={robot.arm.mode})")
             joint_code, raw_joints = robot.arm.get_servo_angle(is_radian=False)
@@ -222,18 +271,40 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
 
         phase("Pre-grasp / adjusting width / approach")
         approach_metrics = {}
+        width_metrics = {}
+        width_options = ({'metrics': width_metrics}
+                         if get(cfg, 'gripper.pre_open_during_reporting', False) else {})
         planned = {} if prepared_pick is None else dict(
             commands=prepared_pick.approach_commands,
             j7_limits=cfg["selection"].get("j7_limit_deg", [-89., 90.]))
-        if prepared_pick is not None and prepared_pick.speed_scale < 1:
+        if prepared_pick is not None:
             pre_command, grasp_command = prepared_pick.approach_commands
-            console.row("접근 명령", f"pre-grasp {pre_command.speed:g} → grasp {grasp_command.speed:g} mm/s")
-        if not approach_blended(robot, sel.T_tcp_pre, sel.T_tcp_grasp,
-                                r, check=check_approach,
-                                prepare=lambda: gripper.pre_open(sel.open_width_m, check=check_preopen),
-                                metrics=approach_metrics, **planned):
-            return "abort", "연속 접근 이동"
+            transition = 'pre-grasp 감속·정지 후 접근' if pre_command.radius < 0 else '연결 접근'
+            console.row("접근 명령", f"pre-grasp {pre_command.speed:g} → grasp {grasp_command.speed:g} mm/s · {transition}")
+        approached = False
+        try:
+            approached = approach_blended(
+                robot, sel.T_tcp_pre, sel.T_tcp_grasp, r, check=check_approach,
+                prepare=lambda: gripper.pre_open(
+                    sel.open_width_m, check=check_preopen, **width_options),
+                metrics=approach_metrics, **planned)
+        finally:
+            if on_motion is not None:
+                on_motion(approach_execution=dict(approach_metrics, width=width_metrics,
+                                                 arrived=approached,
+                                                 joint_rate_screen=list(getattr(
+                                                     prepared_pick, 'approach_joint_rate_screen', ()))))
+        if not approached:
+            message = approach_metrics.get('failure_message')
+            return "abort", "연속 접근 이동" + (f': {message}' if message else '')
         if timing is not None and approach_metrics:
+            for key, label in (
+                    ('before_queue_s', '접근 최종 명령 전'),
+                    ('after_queue_s', '접근 최종 명령 후'),
+                    ('width_s', '그리퍼 폭 조절 (접근과 병행)'),
+                    ('confirm_s', '접근 도착 정지 확인')):
+                if key in approach_metrics:
+                    timing.detail(label, approach_metrics[key])
             timing.notes.append(
                 f"접근 분해: 최종 명령 전 {approach_metrics['before_queue_s']:.2f}s · "
                 f"명령 후 도착 확인 {approach_metrics['after_queue_s']:.2f}s")
@@ -241,6 +312,10 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
                 f"폭 조절 {approach_metrics['width_s']:.2f}s는 이동과 병행 (위 시간에 포함)")
             timing.notes.append(
                 f"파지점 도착 후 정지 확인 {approach_metrics['confirm_s']:.2f}s (접근에 포함)")
+            if width_metrics.get('early_command'):
+                timing.notes.append(
+                    f"폭 명령 선행 {width_metrics['early_lead_s']:.2f}s · "
+                    '후보 확정 후 기록과 병행, 최종 접근 전 폭 도착 확인')
     else:
         res = {}
         t0 = time.monotonic()
@@ -282,7 +357,7 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
         if stream is not None:
             stream.raise_if_failed()
         if stop is not None and stop.requested:
-            raise RuntimeError("사용자 정지 요청")
+            raise _PlanningStopped("사용자 정지 요청")
         if check_observation is not None:
             check_observation()
 
@@ -300,24 +375,46 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
         plan = prepare_transfer(
             robot, sel.T_tcp_pre, sel.T_tcp_lift, r, d, transfer_sign=transfer_sign,
             j7_limits=cfg.get("selection", {}).get("j7_limit_deg", [-89., 90.]),
-            planning_j7_limits=candidate_j7_limits(cfg.get("selection", {})),
+            escape_workspace=cfg.get('selection', {}),
+            escape_check=(None if escape_scene is None else
+                          lambda route: inspect_axis_extension(escape_scene, route, sel.open_width_m)),
+            # The 10-degree candidate reserve is a pre-approach screen, not a
+            # second physical limit. Recheck the entire return route against
+            # the hard limit from the measured grasp state, even if reserve
+            # was consumed by the controller's redundant IK branch.
             camera_up=constraint, allow_symmetry=True, check=check_transfer, **preferred)
-    except (CameraError, ScaleError):
+    except (CameraError, ScaleError, MotionCancelled):
         raise
     except PlanRejected as exc:
         print(f"[계획 기각] {exc}")
+        if planning_failure is not None:
+            planning_failure.update(reason=str(exc), retryable=True)
+        if on_motion is not None:
+            on_motion(transfer_rejection=dict(
+                reason=str(exc), retryable=True,
+                rejected_routes=list(getattr(exc, 'rejections', ())),
+                planning_diagnostics=getattr(exc, 'planning_diagnostics', {})))
         if prepared_pick is None:
             return "abort", "상승 경로 준비"
         phase("Returning for replanning")
         console.row("재계획", "이송 대안 소진 · 그리퍼 개방 상태로 접근 경로 복귀 검사")
         check_transfer()
-        if recover_unclosed_pick(
+        recovery_metrics = {}
+        try:
+            recovered = recover_unclosed_pick(
                 robot, prepared_pick, r, check=check_transfer,
-                j7_limits=cfg["selection"].get("j7_limit_deg", [-89., 90.])):
+                j7_limits=cfg["selection"].get("j7_limit_deg", [-89., 90.]),
+                metrics=recovery_metrics)
+        finally:
+            if on_motion is not None:
+                on_motion(recovery_execution=recovery_metrics)
+        if recovered:
             return "replan", "경로 기각 · 스캔 위치 복귀 완료"
         return "abort", "재계획 복귀 실패"
     except RuntimeError as exc:
         print(f"[robot] {exc}")
+        if planning_failure is not None:
+            planning_failure.update(reason=str(exc), retryable=False)
         predicted = getattr(sel, "j7_range_deg", None)
         if predicted is not None:
             console.row("선정 시 IK", f"예상 J7 {predicted[0]:.1f}~{predicted[1]:.1f}° · "
@@ -325,12 +422,61 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
         return "abort", "상승 경로 준비"
     if plan.transfer_sign != transfer_sign:
         console.row("상승 계획", f"실측 자세에서 대칭 방향 변경 {transfer_sign:+d} → {plan.transfer_sign:+d}")
-    if plan.speed_scale < 1:
-        console.row("상승 계획", "속도 검사에 걸린 연결 구간만 감속 · " + " · ".join(
-            f"{command.label} {command.speed:g}{'°/s' if command.kind == 'joint' else 'mm/s'}"
-            for command in plan.commands))
+    if on_motion is not None:
+        on_motion(transfer_plan=dict(
+            route=getattr(plan, 'route_name', 'configured'), continuous=plan.continuous,
+            single_ascent=plan.single_ascent,
+            planning_diagnostics=getattr(plan, 'planning_diagnostics', {}),
+            phase_choice=getattr(plan, 'phase_choice', None),
+            rejected_routes=list(getattr(plan, 'rejections', ())),
+            joint_rate_screen=list(getattr(plan, 'joint_rate_screen', ())),
+            escape_scene_check=getattr(plan, 'escape_evidence', None),
+            commands=[asdict(command) for command in plan.commands],
+            units='Cartesian target mm/rad, speed mm/s, acceleration mm/s²; joint deg/deg/s/deg/s²',
+            meaning='Native-accepted command limits, not measured velocity or contact clearance'))
+    for rate in getattr(plan, 'joint_rate_screen', ()):
+        if rate['speed_scale'] < 1:
+            console.row('관절 속도 계획', f"{rate['label']} · J{rate['limiting_joint']} 표본 추정 "
+                        f"{rate['nominal_peak_deg_s']:.1f}°/s · "
+                        f"구간 명령 상한 {rate['speed_scale']:.0%} (실측 속도 아님)")
+    limits = []
+    for command in plan.commands:
+        unit = '°' if command.kind == 'joint' else 'mm'
+        limits.append(f"{command.label} {command.speed:g}{unit}/s "
+                      f"(가속도 {command.acceleration:g}{unit}/s²)")
+    console.row("상승 계획", (
+        "속도 검사에 걸린 연결 구간만 감속 · " if plan.speed_scale < 1 else ""
+    ) + " · ".join(limits))
+    if d.get('cartesian_transfer_blend_radius_mm', 0):
+        console.row('이송 방식', 'Cartesian 연결 · 릴리즈에서 정지'
+                    if plan.commands[-1].kind == 'cartesian'
+                    else '정지 후 조인트 이송 · Cartesian 대안 미채택')
+    choice = getattr(plan, 'phase_choice', None)
+    if choice:
+        labels = {'continuous_cartesian': '연속 이송', 'stopped_joint': '상공 정지 후 관절 이송'}
+        estimates = ' / '.join(
+            f"{labels[key]} {value['total_s']:.2f}s"
+            for key, value in choice['estimates'].items())
+        console.row('이송 비교', f"{estimates} · 계산 추정 · {labels[choice['selected']]} 선택")
     if getattr(plan, "route_name", "configured") != "configured":
         console.row("상승 경로", f"{plan.route_name} · 이송 시작 Z {plan.upper[2, 3] * 1000:.0f} mm")
+    if plan.single_ascent:
+        console.row('상승 연결', '파지점 → 이송 높이 단일 명령 · pre-grasp 속도 전환 제거 · '
+                    '첫 가속도 상한 유지, 첫 구간 고정 속도 상한 해제')
+    elif plan.commands and plan.commands[0].radius > 0:
+        connection = (f'첫 후퇴 연결 반경 {plan.commands[0].radius:g} mm · '
+                      f'이송 시작 Z {plan.upper[2, 3] * 1000:.0f} mm · '
+                      + ('상승 뒤 조인트 이송 전 정지 유지' if not plan.continuous
+                         else 'Cartesian 릴리즈까지 연결' if plan.commands[-1].kind == 'cartesian'
+                         else '조인트 이송까지 연결'))
+        console.row('후퇴 연결', connection)
+        if viz is not None:
+            transfer_mode = ('stop before joint transfer' if not plan.continuous
+                             else 'blend through Cartesian release'
+                             if plan.commands[-1].kind == 'cartesian'
+                             else 'blend into joint transfer')
+            viz.log_text(f'Retreat blend radius {plan.commands[0].radius:g} mm; '
+                         f'transfer start Z {plan.upper[2, 3] * 1000:.0f} mm; {transfer_mode}')
     if timing is not None:
         angle = pose_delta(plan.pre, plan.upper)[1]
         direction = {'grasp': '파지 방향 유지', 'upright': '가까운 수직',
@@ -342,6 +488,8 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
         timing.notes.append(f"상승 방향 {direction} · TCP 자세 전환 {angle:.1f}° · "
                             f"이송 시작 Z {plan.upper[2, 3] * 1000:.0f} mm")
 
+    close_metrics = {}
+
     def check_close():
         check_transfer()
         state_code, state = robot.arm.get_state()
@@ -349,31 +497,50 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
         queue_code, pending = robot.arm.get_cmdnum()
         if (state_code or error_code or queue_code or errors[0]
                 or state != 2 or pending != 0 or robot.arm.mode != 0):
-            log_controller_fault(robot, errors)
+            close_metrics['detected_state'] = dict(state=state, pending=pending,
+                                                   errors_reply=repr((error_code, errors)))
             raise RuntimeError(
                 f"파지 닫힘 중 로봇 오류/정지 상태 변경 — 상승하지 않습니다 "
                 f"(state={state}, error/warn={errors}, pending={pending}, "
                 f"read_codes={[state_code, error_code, queue_code]})")
 
-    phase("Closing gripper")
+    phase("Waiting for baseline" if before_close is not None else "Closing gripper")
     try:
         check_close()
         if before_close is not None:
             before_close(check=check_close)
             check_close()
-        observation = {} if on_close_command is None else {"on_command": on_close_command}
-        ok, pos = gripper.grip(check=check_close, **observation)
+            phase("Closing gripper")
+        record_feedback_snapshot(robot, 'before_gripper_close')
+        check_close()
+        def close_event(event, acknowledged=None):
+            mark_motion_evidence(robot, 'gripper_close_' + str(event), acknowledged=acknowledged)
+            if on_close_command is not None:
+                if acknowledged is None:
+                    on_close_command(event)
+                else:
+                    on_close_command(event, acknowledged)
+
+        ok, pos = gripper.grip(check=check_close, on_command=close_event, metrics=close_metrics)
+        check_close()
+        record_feedback_snapshot(robot, 'after_gripper_close', record=close_metrics)
         check_close()
     except BaseException as exc:
+        close_metrics['failure_message'] = str(exc)
         robot.stop_motion()
         try:
             gripper.stop()
         except Exception as stop_error:
             print(f"경고: 닫힘 중단 후 그리퍼 정지 실패 ({stop_error})")
-        if isinstance(exc, (CameraError, ScaleError)) or not isinstance(exc, RuntimeError):
+        if isinstance(exc, RuntimeError) and not isinstance(exc, (CameraError, ScaleError, MotionCancelled)):
+            capture_motion_fault(robot, '파지 닫힘', close_metrics, after_stop=True)
+        if isinstance(exc, (CameraError, ScaleError, MotionCancelled)) or not isinstance(exc, RuntimeError):
             raise
         print(f"[gripper] {exc}")
-        return "abort", "파지 닫힘"
+        return "abort", f"파지 닫힘: {exc}"
+    finally:
+        if on_motion is not None:
+            on_motion(close_execution=close_metrics)
     console.detail(f"닫힘: finger {pos}% · 판정 {'적용' if grip_check else '미적용'}")
     if not ok and grip_check:
         phase("Reopening / retracting")
@@ -385,10 +552,18 @@ def pick_and_place(robot, gripper, sel, cfg, auto, payload=None,
     phase("Retreat / rise / transfer" if plan.continuous else "Retreat / rise / stop / transfer")
 
     transfer_metrics = {}
-    if not lift_and_transfer_blended(robot, plan, r, d,
-                                     check=check_transfer, on_stage=phase,
-                                     metrics=transfer_metrics):
-        return "abort", transfer_metrics.get('failure_stage', '상승/이송 이동')
+    try:
+        transferred = lift_and_transfer_blended(robot, plan, r, d,
+                                               check=check_transfer, on_stage=phase,
+                                               metrics=transfer_metrics)
+    finally:
+        if on_motion is not None:
+            on_motion(transfer_execution=transfer_metrics)
+    if not transferred:
+        reason = transfer_metrics.get('failure_stage', '상승/이송 이동')
+        if transfer_metrics.get('failure_message'):
+            reason += ': ' + transfer_metrics['failure_message']
+        return "abort", reason
     if timing is not None and transfer_metrics:
         if 'continuous_transfer_s' in transfer_metrics:
             timing.notes.append(
@@ -427,7 +602,7 @@ def method_label(cfg):
 
 
 class StopRequest:
-    """Ctrl+C 1회 = 현재 사이클 후 정지(홈 복귀), 2회 = 즉시 KeyboardInterrupt."""
+    """Ctrl+C requests a checked cancellation; a second raises KeyboardInterrupt."""
 
     def __init__(self):
         self.requested = False
@@ -438,7 +613,7 @@ class StopRequest:
             signal.signal(signal.SIGINT, self._prev)
             raise KeyboardInterrupt
         self.requested = True
-        print("\n[정지 요청] 현재 사이클을 마치고 홈 복귀 후 종료합니다 "
+        print("\n[정지 요청] 다음 동작을 차단하고 현재 이동의 정지·종료를 처리합니다 "
               "(즉시 중단: Ctrl+C 한 번 더)")
 
     def restore(self):
@@ -476,12 +651,28 @@ def run(cfg, auto=True, dry_run=False, controller=None):
 def _run(cfg, auto=True, dry_run=False, controller=None):
     """데모 루프 실행. 반환: stats dict."""
     from pathlib import Path
+    from .drop_target import height_offset_mm, resolve_drop_height
+
+    release_height_offset = height_offset_mm(cfg)
+    cartesian_transfer = cartesian_transfer_radius(cfg.get('drop', {})) > 0
+    if cartesian_transfer and get(cfg, 'payload_check.enabled', False):
+        raise ValueError('Cartesian 이송은 기존 릴리즈 관절 자세의 payload_check와 함께 사용할 수 없습니다')
 
     roi = require(cfg, "scan_roi_px", "scripts/set_roi.py 로 스캔 영역을 지정하세요")
     if not dry_run:
         require(cfg, "drop.joints_deg", "scripts/teach_drop.py 로 릴리즈 자세를 티칭하세요")
     out_cfg = cfg.get("output") or {}
     save_cycles = bool(out_cfg.get("save_cycles", False))
+    execution_collision = bool(get(cfg, 'execution_collision.enabled', False))
+    if execution_collision:
+        FingerGeometry.from_config(cfg)
+        radius = float(cfg['robot'].get('pregrasp_blend_radius_mm', 5))
+        if not np.isfinite(radius) or radius < 0:
+            raise ValueError('robot.pregrasp_blend_radius_mm는 유한한 0 이상의 값이어야 합니다')
+        # Report covers the nominal straight segment, not the rounded entry.
+        # Enforced policies need the exact stop for their path model to apply.
+        if radius != 0 and get(cfg, 'execution_collision.insertion_policy', 'reject') != 'report':
+            raise ValueError('실물 핑거 직선 접근 검사는 robot.pregrasp_blend_radius_mm=0이 필요합니다')
     pilot_enabled = bool(get(cfg, "scale_pilot.enabled", False)) and not dry_run
     if pilot_enabled and not save_cycles:
         raise ValueError("저울 예비 실험은 output.save_cycles=true로 입력·설정을 보존해야 합니다")
@@ -497,9 +688,11 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
     # Validate the threshold before initializing any robot or gripper hardware.
     pilot = DeliveryPilot(cfg["scale_pilot"], outdir) if pilot_enabled else None
     pilot_open = False
-    overlap_measurements = pilot_enabled and auto and get(cfg, "scale_pilot.overlap_measurements", False)
+    overlap_measurements = pilot_enabled and (
+        not pilot.required or (auto and get(cfg, "scale_pilot.overlap_measurements", False)))
     scale_worker = None
     scale_job = None
+    scale_job_trial_id = None
     if save_cycles:
         outdir.mkdir(parents=True, exist_ok=True)
 
@@ -516,12 +709,12 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
     if not grip_check:
         console.row("판정", "파지 판정 미적용 · 닫힘 완료 후 이송 · 파지 실패 기반 재시도 없음")
 
-    # 빈 박스 하강 제한 (옵션) — dry-run은 실제 로봇 자세가 없어 미적용
+    # 바닥 하강 제한 — dry-run은 실제 로봇 자세가 없어 미적용
     floor_map = None
     fl = cfg.get("floor_limit") or {}
     if fl.get("enabled", False) and not dry_run:
-        floor_map = FloorMap.load(fl["map_path"])
-        console.row("하강 제한", f"높이맵 {floor_map.z.shape} · "
+        floor_map = load_floor_surface(fl)
+        console.row("하강 제한", f"{floor_map.description} · "
                     f"여유 {fl.get('clearance_m', 0.008) * 1000:.0f} mm")
 
     # 페이로드 확인 (옵션) — 판정 미적용 모드에선 기준값 미측정이 실행을 막지 않음
@@ -545,6 +738,9 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
     def finish_cycle(outcome, reason=None):
         if cycle_timing is None or cycle_timing.finished:
             return
+        if controller is not None:
+            controller.finish_timing(
+                complete=outcome in ('success', 'fail') and cycle_timing.stage == "개방")
         seconds = cycle_timing.finish()
         completed = outcome == "success" and not dry_run
         if completed:
@@ -552,19 +748,42 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
         label = {"success": "이송 완료", "fail": "파지 판정에 따른 재시도", "replan": "경로 재선정",
                  "abort": "중단", "no_candidate": "후보 없음", "preview": "미리보기 완료"}[outcome]
         console.row("결과", label + (f" · {reason}" if reason else ""))
-        summary = cycle_timing.report(completed=completed, stats=takt)
+        cycle_timing.report(completed=completed, stats=takt)
         if viz is not None:
-            viz.log_text(f"사이클 {stats['cycles']}: {label} · {summary}")
+            status = {"success": "transfer complete", "fail": "grasp check retry",
+                      "replan": "replanning", "abort": "aborted",
+                      "no_candidate": "no candidate", "preview": "preview complete"}[outcome]
+            viz.log_text(f"Cycle {stats['cycles']}: {status}; elapsed {seconds:.2f} s")
+            if outcome == 'abort' and reason:
+                codes = re.findall(r'\bC\d+\b|\b(?:state|error|code)=(?:\[[\d, ]+\]|-?\d+)', str(reason))
+                detail = str(reason) if str(reason).isascii() else (
+                    (', '.join(codes) + '; ' if codes else '')
+                    + 'see terminal and saved run logs for details.')
+                viz.log_text(f'Execution aborted: {detail}', level='ERROR')
 
     home_on_exit = False  # 제어된 종료(q·취소 등)에서만 True — 예외 시 모션 금지
     measurement_error = None
     cleanup_interrupt = None
 
+    def report_user_cancellation(exc):
+        # A stop request is not proof that an in-flight command stopped. Only
+        # fresh read-only controller evidence removes the equipment-fault gate.
+        if controller is not None:
+            try:
+                message = ('로봇 미연결 · 실행 중인 이동 없음' if robot is None else
+                           _confirm_cancelled_motion_stopped(robot))
+            except Exception as state_error:
+                controller.problem('interrupted', f'{exc} · {state_error}')
+            else:
+                if controller.reason is None:
+                    controller.reason = 'user_stop'
+                controller.phase('stopping', f'{exc} · {message}')
+
     def check_weighing():
         # Main-thread guard, only used at stationary measurement barriers.
         stream.raise_if_failed()
         if stop.requested or stream.quit_requested:
-            raise ScaleError("측정 중 사용자 정지 요청")
+            raise ScaleMeasurementCancelled("측정 중 사용자 정지 요청")
         _require_stopped(robot)
 
     def report_delivery(measured):
@@ -577,21 +796,35 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
         console.row("도착 판정", f"사이클 {cycle} · " + label
                     + ('' if delta is None else f' · Δ{delta:+.3f} g'))
         console.row("도착 누적", pilot.summary_text())
-        if measured['delivery_detected'] is None:
-            raise ScaleError(f"도착 판정 보류: {measured['reason']} — 상태 확인 후 새 실행 필요")
+        if measured['delivery_detected'] is None and pilot.required:
+            raise _DeliveryReviewRequired(
+                f"도착 판정 보류: {measured['reason']} — 도착 여부를 확인해 주세요")
 
     def collect_scale_job(check=None):
-        nonlocal scale_job
+        nonlocal scale_job, scale_job_trial_id
         if scale_worker is None or not scale_worker.pending:
             return
+        if not pilot.required:
+            scale_worker.skip_unfinished()
         job = scale_job
+        trial_id = scale_job_trial_id
+        previous_stage = None
+        if job == 'post' and cycle_timing is not None and not cycle_timing.finished:
+            previous_stage = cycle_timing.stage
+            cycle_timing.mark('이전 도착 판정 대기')
         started = time.monotonic()
         try:
             measured = scale_worker.wait(check=check)
         finally:
+            waited = time.monotonic() - started
+            if previous_stage is not None:
+                cycle_timing.mark(previous_stage)
+            if controller is not None and trial_id is not None:
+                label = '저울 사전 잔여 대기' if job == 'baseline' else '저울 사후 잔여 대기'
+                controller.timing_detail(label, waited, trial_id=trial_id)
             if not scale_worker.pending:
                 scale_job = None
-        waited = time.monotonic() - started
+                scale_job_trial_id = None
         if cycle_timing is not None and not cycle_timing.finished:
             phase = '사전' if job == 'baseline' else '이전 사후'
             cycle_timing.notes.append(f"저울 {phase} 잔여 대기 {waited:.2f}s (병행 측정)")
@@ -608,11 +841,19 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
             pilot.__enter__()
             pilot_open = True
             if controller is not None:
-                controller.equipment('scale', 'ready', 'USB 저울 연결됨 · 시도별 새 기준 무게 측정')
+                controller.equipment('scale', 'unused' if pilot.unavailable_reason else 'ready',
+                                     pilot.unavailable_reason or 'USB 저울 연결됨 · 시도별 새 기준 무게 측정')
+            if not pilot.required:
+                console.row('저울 정책', '관찰 전용 · 미연결/미측정/도착 미감지여도 계속 실행')
+                if pilot.unavailable_reason:
+                    console.row('저울 미사용', pilot.unavailable_reason)
             if overlap_measurements:
                 scale_worker = ScaleMeasurementWorker(pilot)
-                console.row("저울 병행", "사후 측정 + 다음 추론 / 사전 측정 + 접근 · 닫힘 전 완료 확인")
+                console.row("저울 병행", "사후 측정 + 다음 추론 / 사전 측정 + 접근 · "
+                            + ('닫힘 전 완료 확인' if pilot.required else '늦은 측정은 건너뜀'))
             console.row("저울", "한 개 이상 도착 감지 · 무게 기반 예비 판정 · 물체 개수는 별도 확인")
+            if pilot.auto_zero_under_zero:
+                console.row('저울 영점', '새 기준 측정의 지속 음수에서만 1회 요청 · 이송 후 측정에는 미적용')
             console.row("저울 기록", str(outdir / 'delivery_events.jsonl'))
         viz = RerunViz(cfg, run_name, out_dir=Path(out_cfg.get("dir", "outputs")))
         console.row("연결", "카메라 / 검출기" + ("" if dry_run else " / 로봇 / 그리퍼"))
@@ -632,7 +873,7 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
         if save_cycles:
             write_manifest(cfg, outdir / 'manifest.json', detector=detector)
         console.row("모델 로그", str(outdir / "model_init.log"))
-        viz.log_text(f"방법: {detector.describe()}  설정: {cfg['_config_path']}")
+        viz.log_text(f"Method: {detector.describe()}  Config: {cfg['_config_path']}")
         needs_pose = getattr(detector, 'requires_camera_pose', False) is True
         if not needs_pose:
             _warmup_detector(detector, stream, cfg, roi)
@@ -661,6 +902,15 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
             if (stream.quit_requested or stop.requested
                     or (controller is not None and controller.should_stop)):
                 return stats
+            if release_height_offset or cartesian_transfer:
+                cfg = resolve_drop_height(robot, cfg)
+                resolved_drop = cfg['drop']['height_resolution']
+                console.row('릴리즈 높이',
+                            f"{resolved_drop['reference_tcp_mm_rad'][2]:.1f} → "
+                            f"{resolved_drop['target_tcp_mm_rad'][2]:.1f} mm · "
+                            'base Z 변경 · XY/자세 유지 · 이송 경로는 별도 사전 검사')
+                if save_cycles:
+                    write_manifest(cfg, outdir / 'manifest.json', detector=detector)
             if needs_pose:
                 console.row('GFLA 좌표', '작업대=로봇 베이스 · 실측 홈 자세 + hand-eye')
                 warm_flange, _ = robot.get_flange_pose()
@@ -685,7 +935,6 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
         fail_streak = 0
         scan_pose_ready = True  # Initial home, or a checked reverse approach, already completed.
         post_home_completed_at = None  # Only the preceding pilot's post-measurement home.
-        fresh_scan = False
         unsafe_stop = False  # 이동 실패 abort — 자동 홈 복귀 금지(2차 충돌 위험)
         while not (stream.quit_requested or stop.requested):
             if controller is not None:
@@ -703,7 +952,9 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                 n = stats["cycles"]
                 scan_label = "DRY-RUN · 홈 자세 가정" if dry_run else "홈 → 파지 → 릴리즈"
                 console.section(f"CYCLE {n:03d}  |  {scan_label}")
-                cycle_timing = CycleTiming()
+                cycle_timing = CycleTiming(
+                    on_mark=controller.timing_mark if controller is not None else None,
+                    on_detail=controller.timing_detail if controller is not None else None)
                 viz.set_cycle(n)
                 viz.log_stage("Homing" if not dry_run else "Home pose preview")
                 stream.set_status(f"CYCLE {n}: HOMING")
@@ -721,6 +972,10 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     viz.log_robot(q_home)
                 T_base_cam = T_base_flange @ T_flange_cam
 
+            if controller is not None:
+                controller.begin({'cycle': n, 'inference_retry': inference_retry})
+            if robot is not None:
+                begin_motion_evidence(robot, f'cycle{n:03d}_attempt{inference_retry:02d}')
             cycle_timing.mark("캡처·안정화")
             if controller is not None:
                 controller.phase('capture', 'RGB-D 캡처 및 안정화')
@@ -731,24 +986,23 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                 # The camera keeps filtering while the stationary pilot weighs.
                 # Count that elapsed time toward settling, once, without reusing
                 # any weight reading or changing startup/replanning waits.
-                settle_s = .3
+                settle_s = .5
                 if post_home_completed_at is not None:
                     settle_s = max(0., settle_s - (time.monotonic() - post_home_completed_at))
                 post_home_completed_at = None
                 if settle_s > 0:
                     time.sleep(settle_s)
-            rgb, depth_m, K = (stream.snapshot(fresh=True) if inference_retry or fresh_scan
-                               else stream.snapshot())
-            fresh_scan = False
+            # Require a frame published after settling, rather than the cached
+            # frame from just before the wait ended. The stream keeps filtering.
+            rgb, depth_m, K = stream.snapshot(fresh=True)
             if controller is not None:
-                controller.begin({'cycle': n, 'inference_retry': inference_retry})
                 controller.phase('inference', '추론 및 파지 후보 선정')
 
             # 입력: ROI 밖 depth 무효화(0) — 전 방법 동일. 전체 프레임 추론 시 후보가
             # ROI 밖(릴리즈 박스 더미)에 몰려 ROI 내 후보가 0개가 되는 것을 방지.
             # 무효 depth의 정규화/점군 변환은 각 어댑터가 처리한다.
             # 공유 충돌 검사는 ROI 밖 장애물도 포함한 원래 depth를 사용한다.
-            cycle_timing.mark("추론·선정·시각화")
+            cycle_timing.mark("추론·시각화")
             viz.log_stage("Detecting / selecting")
             detection = detect_frame(
                 detector, rgb, depth_m, K, cfg, roi, T_base_cam=T_base_cam,
@@ -780,7 +1034,8 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
             console.row("후보", candidates)
             viz.log_scan(rgb, depth_m, K, T_base_cam, roi)
             viz.log_candidates(gg_roi, K, counts, detect_ms)
-            viz.log_text(f"사이클 {n}: 검출 {detect_ms:.0f}ms + 후처리 {post_ms:.0f}ms, 후보 {counts}")
+            viz.log_text(f"Cycle {n}: detection {detect_ms:.0f} ms + "
+                         f"postprocess {post_ms:.0f} ms; candidates {counts}")
             if stop.requested or stream.quit_requested:
                 break
 
@@ -809,20 +1064,14 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                                       "재추론 한도 도달 — 장면 확인 후 재개하세요."):
                     break
                 failed_pts = []  # A later scene must not inherit an exhausted blacklist.
-                fresh_scan = True
                 continue
-
-            # 사이클 기록: Rerun과 같은 점수 색상/표시 후보, 선정은 청록색.
-            vis = jpg = None
-            if save_cycles:
-                vis = np.ascontiguousarray(rgb[:, :, ::-1]).copy()
-                draw_overlay(vis, roi)
-                draw_score_grippers(vis, gg_roi, K, max_n=int(get(cfg, "rerun.max_candidates", 50)))
-                jpg = outdir / f"cycle{n:03d}_grasps.jpg"
-                cv2.imwrite(str(jpg), vis)
 
             pool = exclude_near(gg_roi, T_base_cam,
                                 failed_pts, cfg["retry"]["exclude_radius_m"])
+            cycle_timing.mark("파지 선정·경로 계획")
+            mark_motion_evidence(robot, 'phase', name='Preparing pick')
+            execution_scene = (ExecutionScene.from_frame(depth_m, K, T_base_cam, cfg)
+                               if execution_collision else None)
             if controller is not None:
                 controller.phase('planning', '파지 자세 및 실행 경로 확인')
             candidate_prepare = None
@@ -842,6 +1091,8 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                             raise PlanRejected("바닥 여유를 확보할 수 없는 파지")
                     cand.pick_plan = prepare_pick(
                         robot, cand, cfg, check=planning_guard,
+                        escape_check=(None if execution_scene is None else lambda route:
+                                      inspect_axis_extension(execution_scene, route, cand.open_width_m)),
                         j7_limits=candidate_j7_limits(cfg["selection"]))
                     cand.j7_range_deg = cand.pick_plan.j7_range_deg
                     return cand
@@ -850,10 +1101,24 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
             s = g_sel = None
             for _ in range(10):
                 preparation = {} if candidate_prepare is None else {"candidate_prepare": candidate_prepare}
+                if execution_scene is not None:
+                    preparation['geometry_prepare'] = execution_scene.prepare
+                if floor_map is not None:
+                    preparation["floor_map"] = floor_map
                 if candidate_prepare is not None:
                     planning_guard()
                     _require_stopped(robot)
                 report = select_grasp(pool, T_base_cam, cfg, robot=robot, **preparation)
+                if execution_scene is not None:
+                    checked = report.selected
+                    Path(str(input_prefix) + '_execution_geometry.json').write_text(json.dumps({
+                        'scope': 'observed_fingers_straight_pre_to_grasp',
+                        'rejected': report.rejected,
+                        'selected': None if checked is None else {
+                            'index': checked.index, 'T_base_tcp_grasp': checked.T_tcp_grasp.tolist(),
+                            'T_base_tcp_pre': checked.T_tcp_pre.tolist(),
+                            'check': checked.execution_geometry},
+                    }, ensure_ascii=False, indent=2) + '\n')
                 if candidate_prepare is not None:
                     planning_guard()
                     _require_stopped(robot)
@@ -866,12 +1131,6 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                 adj, d_back = clamp_to_floor(cand, pool[cand.index],
                                              floor_map, cfg)
                 if adj is not None:
-                    if d_back > 0:
-                        z0 = cand.T_tcp_grasp[2, 3] * 1000
-                        z1 = adj.T_tcp_grasp[2, 3] * 1000
-                        print(f"  [floor_limit] 삽입 {d_back * 1000:.1f}mm 축소: "
-                              f"TCP 목표 z {z0:.1f} → {z1:.1f}mm "
-                              f"(표면 여유 {fl.get('clearance_m', 0.008) * 1000:.0f}mm 확보)")
                     s, g_sel = adj, pool[cand.index]
                     break
                 print(f"  하강 제한: #{cand.index} 탈락 — 필요 후퇴 "
@@ -894,7 +1153,7 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     break
                 console.row("선정", f"실행 가능한 그립 없음 · 탈락 {len(report.rejected)}건")
                 console.detail(report.summary())
-                viz.log_text(f"실행 가능한 그립 없음 (탈락 {len(report.rejected)}건)", level="WARN")
+                viz.log_text(f"No executable grasp ({len(report.rejected)} candidates rejected)", level="WARN")
                 if inference_retry < max_inference_retries:
                     inference_retry += 1
                     console.row("재추론", f"{inference_retry}/{max_inference_retries} · 선정 실패 · 새 프레임")
@@ -905,29 +1164,41 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                                       "재추론 한도 도달 — 실행 가능한 자세가 없습니다."):
                     break
                 failed_pts = []
-                fresh_scan = True
                 continue
 
             inference_retry = 0
             stream.raise_if_failed()
+            if (auto and not dry_run and
+                    get(cfg, 'gripper.pre_open_during_reporting', False)):
+                # Selection (including native route checks) is final. The arm
+                # remains at the scan pose while image/journal work overlaps
+                # finger movement. Arrival is still verified in approach_blended.
+                planning_guard()
+                s.pick_plan.check_start(robot)
+                gripper.begin_pre_open(s.open_width_m, check=planning_guard)
             g_one = pool[s.index:s.index + 1]
+            # The score-ordered prefix failed selection. Keep the chosen grasp
+            # first and the remaining postprocess-filtered alternatives behind it.
+            # These alternatives have not all undergone robot path checks.
+            display_grasps = pool[s.index:]
             segs = gripper_segments_px(g_sel, K)
             uv = project_px([np.asarray(g_sel.translation)], K)[0]
             stream.set_marks([{
                 "segments_px": segs, "color": (255, 215, 65),
-                "label": f"SELECTED {s.score:.2f}",
+                "label": f"TOP 1 {s.score:.2f}",
                 "anchor": uv if np.isfinite(uv).all() else None,
             }])
-            if vis is not None:  # 선정 그립을 기록 이미지에도 갱신
-                for a, b in segs:
-                    cv2.line(vis, a, b, (20, 24, 28), 6, cv2.LINE_AA)
-                    cv2.line(vis, a, b, (255, 215, 65), 3, cv2.LINE_AA)
-                cv2.imwrite(str(jpg), vis)
+            if save_cycles:
+                vis = np.ascontiguousarray(rgb[:, :, ::-1]).copy()
+                draw_overlay(vis, roi)
+                draw_score_grippers(vis, display_grasps, K,
+                                    max_n=int(get(cfg, "rerun.max_candidates", 50)))
+                cv2.imwrite(str(outdir / f"cycle{n:03d}_grasps.jpg"), vis)
             stream.set_status(f"CYCLE {n}: GRASP score={s.score:.2f} "
                               f"w={s.width_m * 1000:.0f}mm")
-            msg = (f"선정: 순위 {s.index + 1}/{len(pool)}, score {s.score:.6g}, "
-                   f"폭 {s.width_m * 1000:.0f}mm → 개방 {s.open_width_m * 1000:.0f}mm, "
-                   f"tilt {s.tilt_deg:.0f}°, 지점 {np.round(s.p_base * 1000, 1).tolist()} mm")
+            msg = (f"Selected: rank {s.index + 1}/{len(pool)}, score {s.score:.6g}, "
+                   f"width {s.width_m * 1000:.0f} mm -> opening {s.open_width_m * 1000:.0f} mm, "
+                   f"tilt {s.tilt_deg:.0f} deg, detection point {np.round(s.p_base * 1000, 1).tolist()} mm")
             console.row("선정", f"#{s.index + 1}/{len(pool)} · score {s.score:.6g} · "
                         f"폭 {s.width_m * 1000:.0f} → 개방 {s.open_width_m * 1000:.0f} mm · "
                         f"기울기 {s.tilt_deg:.0f}°")
@@ -935,6 +1206,19 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                 route = s.pick_plan.transfer_route
                 console.row("전체 경로", f"{route.name} · 이송 시작 Z {route.upper[2, 3] * 1000:.0f} mm · "
                             "접근→복귀→이송 검사 통과")
+            geometry = getattr(s, 'execution_geometry', None)
+            if geometry is not None:
+                if geometry.get('enforced', True):
+                    console.row('실물 접근', f"핑거 직선 경로 검사 · 여유 {geometry['clearance_m']*1000:g}mm · "
+                                f"간섭 회피 후퇴 {geometry['backoff_m']*1000:.1f}mm")
+                else:
+                    console.row('점군 진단', f"핑거 겹침 {geometry['occupied_voxels']} voxel · "
+                                '진단 전용: 이 결과로 후보 기각·목표 후퇴를 하지 않음')
+                    prepared = getattr(s, 'pick_plan', None)
+                    entry_radius = (prepared.approach_commands[0].radius if prepared is not None
+                                    else geometry.get('configured_pregrasp_blend_radius_mm', 0))
+                    if entry_radius > 0:
+                        console.row('진단 범위', '직선 pre→grasp만 계산 · pre-grasp 연결 곡선은 미검사')
             predicted = getattr(s, "j7_range_deg", None)
             if predicted is not None:
                 lo, hi = cfg["selection"].get("j7_limit_deg", [-89., 90.])
@@ -948,11 +1232,26 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
             console.row("TCP 목표", "  ".join(f"{axis} {value * 1000:.1f}" for axis, value in
                                              zip("XYZ", tcp_target))
                         + f" mm · 검출점에서 삽입 {insertion_mm:.1f} mm")
-            viz.log_selected(g_one, s, K)
+            reference_mm = float(s.reference_insertion_m or 0.) * 1000
+            extra_mm = float(cfg.get('selection', {}).get('approach_extra_m', 0.)) * 1000
+            console.row('삽입 구성', f'검출 depth 적용 {reference_mm:.1f} + 추가 {extra_mm:.1f}'
+                        f' → 실행 {insertion_mm:.1f} mm · 검출 depth 보존')
+            if floor_map is not None:
+                nominal_mm = float(cfg["selection"].get("approach_extra_m", 0.0)) * 1000
+                if cfg["selection"].get("use_grasp_depth", True):
+                    nominal_mm += float(g_sel.depth) * 1000
+                back_mm = max(0.0, nominal_mm - insertion_mm)
+                if geometry is not None:
+                    back_mm = max(0., back_mm - geometry['backoff_m']*1000)
+                console.row("하강 제한", f"{floor_map.description} · "
+                            f"삽입 {back_mm:.1f} mm 축소 · "
+                            f"팁 여유 {fl.get('clearance_m', 0.008) * 1000:.0f} mm")
+            viz.log_selected(display_grasps, s, K)
             viz.log_text(msg)
             if controller is not None:
                 controller.annotate(T_base_tcp_grasp=s.T_tcp_grasp.tolist(),
                                     width_m=float(s.width_m), open_width_m=float(s.open_width_m),
+                                    execution_geometry=geometry,
                                     predicted_depth_m=float(g_sel.depth),
                                     executed_insertion_m=float(np.dot(
                                         s.T_tcp_grasp[:3, 3] - s.p_base, s.T_tcp_grasp[:3, 2])))
@@ -975,7 +1274,7 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     controller.complete('nonexecuted', 'stopped_before_execution')
                     break
                 check_weighing()
-                cycle_timing.mark("저울 사전 측정")
+                cycle_timing.mark("저울 사전 시작" if scale_worker else "저울 사전 측정")
                 console.row("저울", "사전 무게 측정 · 접근과 병행" if scale_worker else
                             "파지 전 안정 무게 측정 중")
                 measurement_metadata = {
@@ -987,6 +1286,7 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     'executed_insertion_m': float(np.dot(
                         s.T_tcp_grasp[:3, 3] - s.p_base, s.T_tcp_grasp[:3, 2])),
                     'detect_ms': float(detect_ms), 'post_ms': float(post_ms),
+                    'execution_geometry': getattr(s, 'execution_geometry', None),
                 }
                 if controller is not None:
                     measurement_metadata = controller.metadata(measurement_metadata)
@@ -997,6 +1297,7 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                         controller.baseline(baseline)
                 else:
                     scale_job = 'baseline'
+                    scale_job_trial_id = controller.current_id if controller is not None else None
                     scale_worker.submit_begin(measurement_metadata)
 
             cycle_timing.mark("모션 준비")
@@ -1008,14 +1309,60 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     if pilot is not None:
                         pilot.close_event(event, acknowledged)
                     controller.close_event(event, acknowledged)
-                observation.update(on_close_command=notify_close, on_phase=controller.phase)
+                observation.update(on_close_command=notify_close, on_phase=controller.phase,
+                                   on_motion=controller.annotate)
+            # Collect in memory while moving; persist once execution unwinds,
+            # including faults/camera exceptions and direct CLI without a runner.
+            motion_record = {}
+
+            def record_motion(**values):
+                motion_record.update(values)
+                if controller is not None:
+                    controller.annotate(**values)
+
+            observation['on_motion'] = record_motion
             if scale_worker is not None:
                 observation.update(before_close=collect_scale_job,
                                    check_observation=scale_worker.poll_error)
-            outcome, reason = pick_and_place(robot, gripper, s, cfg, auto,
-                                             payload=payload,
-                                             grip_check=grip_check, stream=stream, viz=viz,
-                                             stop=stop, timing=cycle_timing, **observation)
+            planning_failure = {}
+            try:
+                outcome, reason = pick_and_place(robot, gripper, s, cfg, auto,
+                                                 payload=payload,
+                                                 grip_check=grip_check, stream=stream, viz=viz,
+                                                 stop=stop, timing=cycle_timing,
+                                                 escape_scene=execution_scene,
+                                                 planning_failure=planning_failure, **observation)
+                motion_record.update(outcome=outcome, reason=reason)
+            except BaseException as exc:
+                motion_record.update(outcome='exception', reason=str(exc))
+                raise
+            finally:
+                mark_motion_evidence(robot, 'execution_end',
+                                     outcome=motion_record.get('outcome'), reason=motion_record.get('reason'))
+                motion_record['controller_evidence'] = snapshot_motion_evidence(
+                    robot, max_samples=256 if motion_record.get('outcome') == 'success' else None)
+                if save_cycles:
+                    motion_path = input_prefix.with_name(input_prefix.name + '_motion.json')
+                    try:
+                        motion_path.write_text(json.dumps(motion_record, ensure_ascii=False, indent=2),
+                                               encoding='utf-8')
+                    except OSError as exc:
+                        print(f'경고: 실행 기록 저장 실패 ({motion_path}): {exc}')
+            if get(cfg, 'gripper.pre_open_during_reporting', False):
+                # A rejected first arm command may return before consuming the
+                # width command. Cancel it before waiting for baseline cleanup.
+                gripper.cancel_pre_open()
+            if planning_failure:
+                planning_failure.update(stage='transfer_planning',
+                                        T_base_tcp_grasp=s.T_tcp_grasp.tolist(),
+                                        T_base_tcp_pre=s.T_tcp_pre.tolist())
+                if controller is not None:
+                    controller.annotate(planning_failure=planning_failure)
+                if save_cycles:
+                    failure_path = input_prefix.with_name(input_prefix.name + '_planning_failure.json')
+                    failure_path.write_text(json.dumps(planning_failure, ensure_ascii=False, indent=2),
+                                            encoding='utf-8')
+                    console.row('계획 실패 기록', str(failure_path))
             finish_cycle(outcome, reason)
             viz.log_outcome(g_one, s, outcome, reason)
             if outcome == "success":
@@ -1037,11 +1384,15 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     result = pilot.finish(outcome, 'user_stop_before_post_measurement', measure=False)
                     if controller is not None:
                         controller.delivery(result)
+                    raise ScaleMeasurementCancelled('도착 무게 측정 전 사용자 정지 요청')
                 else:
                     # This is the normal next-cycle home move, brought forward
                     # so neither the robot nor a held object loads the scale.
                     check_weighing()
+                    home_started = time.monotonic()
                     go_home(robot, cfg)
+                    if controller is not None:
+                        controller.timing_detail('놓은 뒤 홈 복귀', time.monotonic() - home_started)
                     scan_pose_ready = True
                     check_weighing()
                     post_home_completed_at = time.monotonic()
@@ -1049,14 +1400,27 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     if controller is not None:
                         controller.phase('weighing', '홈 복귀 후 도착 무게 판정')
                     if scale_worker is None:
-                        report_delivery(pilot.finish(outcome, reason, check=check_weighing))
+                        measurement_started = time.monotonic()
+                        try:
+                            measured = pilot.finish(outcome, reason, check=check_weighing)
+                        finally:
+                            if controller is not None:
+                                controller.timing_detail('저울 사후 측정',
+                                                         time.monotonic() - measurement_started)
+                        report_delivery(measured)
                     else:
                         scale_job = 'post'
+                        scale_job_trial_id = controller.current_id if controller is not None else None
                         scale_worker.submit_finish(outcome, reason)
+            if pilot is None and controller is not None:
+                controller.without_scale(outcome, reason)
             if outcome == "abort":
+                if reason == "사용자 취소":
+                    raise _PlanningStopped(reason)
                 if controller is not None:
-                    controller.problem('execution_aborted', reason or '로봇 실행 중단')
-                if reason in ("사용자 취소", "그리퍼 개방"):  # 로봇 정상 상태
+                    controller.problem('execution_aborted',
+                                       _abort_detail(robot, reason or '로봇 실행 중단'))
+                if reason == "그리퍼 개방":  # 기존 개방 실패 종료 처리
                     print(f"[종료] {reason}")
                 else:
                     unsafe_stop = True
@@ -1069,7 +1433,6 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                 # No close command was sent. Exclude this scene location until
                 # success or an exhausted retry round; do not count a failed grip.
                 scan_pose_ready = True
-                fresh_scan = True
                 failed_pts.append(s.p_base)
                 console.row("재선정", "복귀 완료 · 해당 지점 제외 후 새 프레임에서 계속")
             else:
@@ -1094,11 +1457,12 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                 scale_worker.cancel()
             collect_scale_job(check=stream.raise_if_failed)
         stream.raise_if_failed()
+        if controller is not None and stop.requested and not unsafe_stop:
+            raise _PlanningStopped('사용자 정지 요청')
         home_on_exit = not unsafe_stop  # 루프의 정상 종료(break 포함)에서만 도달
     except _PlanningStopped as exc:
         measurement_error = exc
-        if controller is not None:
-            controller.problem('planning_stopped', str(exc))
+        report_user_cancellation(exc)
         finish_cycle("abort", str(exc))
         console.row("종료", str(exc))
     except CameraError as exc:
@@ -1108,7 +1472,17 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
         finish_cycle("abort", str(exc))
         print(f"\n[중단] {exc} — 추가 접근과 자동 홈 복귀를 수행하지 않습니다.")
         if viz is not None:
-            viz.log_text(f"카메라 오류로 중단: {exc}", level="ERROR")
+            viz.log_text(f"Stopped: camera error ({type(exc).__name__}); "
+                         "see terminal and saved run logs for details.", level="ERROR")
+    except ScaleMeasurementCancelled as exc:
+        measurement_error = exc
+        report_user_cancellation(exc)
+        finish_cycle("abort", str(exc))
+        console.row("측정 취소", str(exc))
+    except _DeliveryReviewRequired as exc:
+        measurement_error = exc
+        finish_cycle("abort", str(exc))
+        console.row("도착 확인", str(exc))
     except ScaleError as exc:
         measurement_error = exc
         if controller is not None:
@@ -1116,9 +1490,38 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
         finish_cycle("abort", str(exc))
         console.row("저울 중단", str(exc))
         if viz is not None:
-            viz.log_text(f"저울 오류/판정 보류로 중단: {exc}", level="ERROR")
+            viz.log_text(f"Stopped: scale error ({type(exc).__name__}); "
+                         "see terminal and saved run logs for details.", level="ERROR")
     finally:
+        primary_error = sys.exc_info()[1]
+        cleanup_errors = []
+
+        def cleanup_resource(label, action):
+            # A failed viewer/model teardown must not leave camera workers or
+            # hardware connections alive after the equipment lease is released.
+            try:
+                action()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+                console.row("종료 오류", f"{label}: {exc}")
+
         try:
+            if robot is not None and save_cycles:
+                # Retain planning/approach failures that never reached the
+                # per-execution finally. Snapshot copies the existing cache;
+                # it does not query, reset, or move the controller.
+                def save_last_motion_evidence():
+                    try:
+                        evidence = snapshot_motion_evidence(robot)
+                        (outdir / 'last_controller_evidence.json').write_text(
+                            json.dumps(evidence, ensure_ascii=False, indent=2), encoding='utf-8')
+                    except Exception as exc:
+                        console.row('진단 기록', f'마지막 제어기 기록 저장 실패: {exc}')
+                cleanup_resource('제어기 진단 기록', save_last_motion_evidence)
+            if gripper is not None and get(cfg, 'gripper.pre_open_during_reporting', False):
+                # Cancel before waiting for a scale job or moving home. A width
+                # command consumed by pre_open is already verified or stopped.
+                cleanup_resource('그리퍼 폭 준비 취소', gripper.cancel_pre_open)
             if scale_worker is not None:
                 # Stop/join before any device, file, or pilot cleanup. No SDK
                 # calls occur in the scale thread, even while the arm moves.
@@ -1136,33 +1539,35 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                     home_on_exit = False
                     measurement_error = measurement_error or exc
                     console.row("저울 측정 종료", str(exc))
-            finish_cycle("abort", "예외 또는 사용자 중단")
-            stop.restore()
+                    if controller is not None and controller.fault is None:
+                        if isinstance(exc, ScaleMeasurementCancelled):
+                            report_user_cancellation(exc)
+                        elif not isinstance(exc, _DeliveryReviewRequired):
+                            code = ('scale_error' if isinstance(exc, ScaleError) else
+                                    'camera_error' if isinstance(exc, CameraError) else
+                                    type(exc).__name__)
+                            controller.problem(code, str(exc))
+            cleanup_resource("사이클 기록", lambda: finish_cycle("abort", "예외 또는 사용자 중단"))
+            cleanup_resource("정지 신호 복원", stop.restore)
             if robot is not None and home_on_exit and (pilot is None or not scan_pose_ready):
-                try:
-                    print("\n종료 — 홈 위치로 복귀합니다.")
-                    go_home(robot, cfg)
-                except Exception as e:
-                    print(f"홈 복귀 실패: {e} — 로봇 상태를 수동 확인하세요.")
+                print("\n종료 — 홈 위치로 복귀합니다.")
+                cleanup_resource("홈 복귀", lambda: go_home(robot, cfg))
             console.section("실행 종료")
             console.row("누적", f"사이클 {stats['cycles']} · 이송 완료 {stats['success']}"
                         + (f" · 파지 판정 재시도 {stats['fail']}" if grip_check else ""))
             console.row("택타임", takt.summary())
             if viz is not None:
-                viz.log_stage("Stopped")
-                viz.log_text(f"실행 종료: 사이클 {stats['cycles']}")
-                viz.close()
+                cleanup_resource("시각화 상태", lambda: viz.log_stage("Stopped"))
+                cleanup_resource("시각화 기록", lambda: viz.log_text(f"Run finished: {stats['cycles']} cycles"))
+                cleanup_resource("시각화 연결", viz.close)
             if detector is not None:
-                detector.close()
+                cleanup_resource("검출기", detector.close)
             if stream is not None:
-                try:
-                    stream.stop()
-                except CameraError as exc:
-                    print(f"카메라 종료 실패: {exc}")
+                cleanup_resource("카메라", stream.stop)
             if gripper is not None:
-                gripper.disconnect()
+                cleanup_resource("그리퍼", gripper.disconnect)
             if robot is not None:
-                robot.disconnect()
+                cleanup_resource("로봇", robot.disconnect)
         finally:
             # Preserve a possibly executed trial even if another device's
             # cleanup fails. Never take more readings during exception cleanup.
@@ -1171,11 +1576,13 @@ def _run(cfg, auto=True, dry_run=False, controller=None):
                 if error_info[0] is None and measurement_error is not None:
                     error_info = (type(measurement_error), measurement_error,
                                   measurement_error.__traceback__)
-                pilot.__exit__(*error_info)
+                cleanup_resource("저울", lambda: pilot.__exit__(*error_info))
                 stats['delivery'] = pilot.summary()
                 console.row("저울 예비 결과", pilot.summary_text())
             if controller is not None:
-                controller.sync_delivery_log()
+                cleanup_resource("도착 기록 동기화", controller.sync_delivery_log)
+        if cleanup_errors and primary_error is None:
+            raise cleanup_errors[0]
     if cleanup_interrupt is not None:
         raise cleanup_interrupt
     return stats

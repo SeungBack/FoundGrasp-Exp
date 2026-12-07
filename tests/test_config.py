@@ -17,16 +17,61 @@ def test_default_config_loads_and_resolves_paths():
     assert cfg["_config_path"] == str(DEFAULT_CONFIG)
 
 
-def test_requested_defaults_are_off():
+def test_grasp_result_checks_default_off():
     cfg = load_config()
-    assert cfg["floor_limit"]["enabled"] is False
     assert cfg["payload_check"]["enabled"] is False
     assert cfg["grip_check"]["enabled"] is False  # 파지 판정 미적용이 기본 (플렉스 팁)
 
 
+@pytest.mark.parametrize("path", [None, "configs/base.yaml"])
+def test_base_height_floor_limit_and_separate_retreat_are_inherited(path):
+    cfg = load_config(path)
+    assert cfg["floor_limit"]["enabled"] is True
+    assert cfg["floor_limit"]["source"] == "plane"
+    assert cfg["floor_limit"]["plane_z_m"] == 0.
+    assert cfg["floor_limit"]["clearance_m"] == .008
+    assert cfg["robot"]["retreat_blend_radius_mm"] == 0
+
+
+def test_fast_profile_compiles_into_approach_and_retreat_commands():
+    import numpy as np
+    from efg.motion_command import approach_commands
+    from efg.transfer_plan import transfer_commands
+
+    cfg = load_config('configs/base.yaml')
+    start, pre, grasp, upper = (np.eye(4) for _ in range(4))
+    start[2, 3], pre[2, 3], grasp[2, 3], upper[2, 3] = .5, .15, .05, .26
+    approach = approach_commands(start, pre, grasp, cfg['robot'])
+    retreat = transfer_commands(grasp, pre, upper, 0, cfg['robot'], cfg['drop'])
+    assert [c.speed for c in approach] == [1000, 200]
+    assert [c.speed for c in retreat] == [150, 1000, 180]
+    assert approach[0].acceleration == 2160
+    assert approach[-1].acceleration == 600
+    assert [c.radius for c in approach] == [10, -1]
+    assert retreat[0].acceleration == 300
+    assert retreat[-1].acceleration == 420
+    assert retreat[0].radius == 10
+    assert retreat[1].radius == -1
+
+
 def test_reproduced_mixed_blend_fault_is_disabled_in_shared_defaults():
     assert load_config()['drop']['transfer_blend_radius_mm'] == 0
-    assert load_config('configs/benchmark.yaml')['drop']['transfer_blend_radius_mm'] == 0
+    assert load_config('configs/base.yaml')['drop']['transfer_blend_radius_mm'] == 0
+
+
+@pytest.mark.parametrize('path', [None, 'configs/base.yaml'])
+def test_scene_report_policy_is_inherited_without_changing_insertion(path):
+    cfg = load_config(path)
+    assert cfg['execution_collision']['enabled'] is True
+    assert cfg['execution_collision']['insertion_policy'] == 'report'
+    assert cfg['selection']['approach_extra_m'] == .05
+    assert cfg['selection']['use_grasp_depth'] is True
+
+
+@pytest.mark.parametrize('policy', ['trim', 'reject'])
+def test_scene_policy_requires_explicit_override(policy):
+    cfg = load_config(overrides=[f'execution_collision.insertion_policy={policy}'])
+    assert cfg['execution_collision']['insertion_policy'] == policy
 
 
 def test_set_override_parses_yaml_values():
@@ -58,7 +103,7 @@ def test_detector_cli_alias_overrides_only_name():
     import argparse
     from efg.config import add_config_args, config_from_args
     args = add_config_args(argparse.ArgumentParser()).parse_args([
-        '--config', 'configs/benchmark.yaml', '--grasp-detector', 'foundgrasp'])
+        '--config', 'configs/base.yaml', '--grasp-detector', 'foundgrasp'])
     cfg = config_from_args(args)
     assert cfg['detector']['name'] == 'foundgrasp'
     assert cfg['detector']['foundgrasp']['top_k'] == 50

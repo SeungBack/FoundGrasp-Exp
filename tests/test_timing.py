@@ -45,3 +45,20 @@ def test_completed_statistics_and_manual_confirmation_are_explicit(monkeypatch, 
     assert "평균 6.00s" in output and "최단 5.00s" in output and "최장 7.00s" in output
     assert "사용자 확인 3.00s" in output
     assert stats.count == 2  # reporting must not add another cycle
+
+
+def test_subinterval_details_are_forwarded_without_double_counting(monkeypatch):
+    clock = [0.]
+    monkeypatch.setattr(timing.time, 'perf_counter', lambda: clock[0])
+    marks, details = [], []
+    cycle = timing.CycleTiming(stage='접근', on_mark=marks.append,
+                               on_detail=lambda label, seconds: details.append((label, seconds)))
+    clock[0] = 2.
+    cycle.detail('폭 조절 (병행)', .8)
+    cycle.mark('닫힘')
+    clock[0] = 3.
+    assert cycle.finish() == 3.
+    assert cycle.durations == {'접근': 2., '닫힘': 1.}
+    assert cycle.details == {'폭 조절 (병행)': .8}
+    assert marks == ['닫힘', '완료']
+    assert details == [('폭 조절 (병행)', .8)]

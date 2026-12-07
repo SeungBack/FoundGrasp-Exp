@@ -106,6 +106,67 @@ def test_healthy_pre_open_does_not_reconnect(make_ctl):
     fake.connect.assert_not_called()
 
 
+def test_early_pre_open_checks_completed_motion_without_sending_again(make_ctl, clock):
+    ctl, fake = make_ctl(stale=False)
+    assert ctl.begin_pre_open(.04)
+    assert fake.read_status.call_count == 1  # send only; no arrival polling yet
+    fake.position = fake.target  # motor completes while the host records the pick
+    clock[0] += .4
+    metrics = {}
+    assert ctl.pre_open(.04, metrics=metrics)
+    assert metrics == dict(early_command=True, early_lead_s=.4)
+    fake.set_finger_position.assert_called_once_with(500)
+    ctl.cancel_pre_open()  # must not stop a later grasp/force hold
+    fake.stop.assert_not_called()
+    fake.connect.assert_not_called()
+
+
+def test_early_pre_open_still_detects_a_lost_command_and_retries_once(make_ctl):
+    ctl, fake = make_ctl(stale=False)
+    send = fake.set_finger_position.side_effect
+    attempts = []
+
+    def lost_once(position):
+        attempts.append(position)
+        return True if len(attempts) == 1 else send(position)
+
+    fake.set_finger_position.side_effect = lost_once
+    assert ctl.begin_pre_open(.04)
+    assert ctl.pre_open(.04)
+    assert attempts == [500, 500]
+    assert fake.position == 500
+
+
+@pytest.mark.parametrize('failure', ['mismatch', 'interrupted', 'dead', 'disconnect'])
+def test_early_width_never_bypasses_verification_or_survives_cancellation(make_ctl, failure):
+    ctl, fake = make_ctl(stale=False, dead=failure == 'dead')
+    assert ctl.begin_pre_open(.04)
+    if failure == 'mismatch':
+        with pytest.raises(RuntimeError, match='폭과 최종 접근 폭'):
+            ctl.pre_open(.06)
+    elif failure == 'interrupted':
+        with pytest.raises(RuntimeError, match='cancelled'):
+            ctl.pre_open(.04, check=Mock(side_effect=RuntimeError('cancelled')))
+    elif failure == 'dead':
+        assert not ctl.pre_open(.04)
+        assert fake.set_finger_position.call_count == 2
+    else:
+        ctl.disconnect()
+        fake.disconnect.assert_called_once()
+    fake.stop.assert_called_once()
+    fake.grip_close.assert_not_called()
+    fake.grip_initialize.assert_not_called()
+
+
+def test_unhealthy_early_read_defers_to_existing_verified_reconnect(make_ctl):
+    ctl, fake = make_ctl()
+    assert not ctl.begin_pre_open(.04)
+    fake.set_finger_position.assert_not_called()
+    assert ctl.pre_open(.04)
+    fake.connect.assert_called_once_with(initialize=False)
+    assert fake.position == 500
+
+
 def test_disabled_recovery_never_reopens_or_blindly_writes(make_ctl):
     ctl, fake = make_ctl(settings={"pre_open_reconnect_timeout_s": 0})
     assert not ctl.pre_open(.04)

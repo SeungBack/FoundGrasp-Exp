@@ -60,6 +60,32 @@ def test_status_semantics():
         assert int(sample.status) == status
 
 
+def test_observed_constant_under_zero_reports_are_not_labelled_fluctuation(tmp_path):
+    # Exact packet seen ten times in the 2026-12-02 baseline timeout.
+    samples = [decode_report(bytes.fromhex('03050bff2a06'), monotonic_s=.2+i*1.008)
+               for i in range(10)]
+    samples += [reading(11., value=0, status=2), reading(12.008, value=0, status=2)]
+    source = recording(tmp_path/'under_zero.jsonl', samples)
+    with ReplayScale(source) as reader:
+        with pytest.raises(ScaleTimeout) as exc:
+            reader.read_stable(10., config=StabilityConfig(min_samples=2))
+        assert 'UNDER_ZERO' in str(exc.value)
+        assert '-4473.555 g' in str(exc.value)
+        assert '10/10회' in str(exc.value)
+        assert 'No stable weight' not in str(exc.value)
+        # A later valid fresh window still succeeds; do not latch the old state.
+        stable = reader.read_stable(3., config=StabilityConfig(min_samples=2))
+        assert stable.weight_g == 0. and stable.samples == 2
+
+
+def test_under_zero_transient_does_not_abort_a_recovered_window(tmp_path):
+    source = recording(tmp_path/'recovery.jsonl', [reading(.2, status=5),
+                        reading(1.2, value=0, status=2), reading(2.21, value=0, status=2)])
+    with ReplayScale(source) as reader:
+        result = reader.read_stable(3., config=StabilityConfig(min_samples=2))
+    assert result.weight_g == 0. and result.samples == 2
+
+
 @pytest.mark.parametrize('raw', [b'', b'\x03\x04', packet() + b'\0',
                                 b'\x01' + packet()[1:], packet(status=0), packet(status=9),
                                 packet(unit=5), packet(exponent=-128),
@@ -88,6 +114,40 @@ def test_stability_needs_duration_samples_and_small_range():
     assert result.end_monotonic_s - result.start_monotonic_s == 1.
 
 
+def test_receipt_window_accepts_saved_cycle2_timing_boundary():
+    # Exact cycle 2 baseline packets from 20261203_133705_073481/scale_samples.jsonl:
+    # equal valid 51.029 g reports received only 29.527 microseconds short of 1 s.
+    tracker = StabilityTracker(StabilityConfig(min_samples=2))
+    times = (167796.370994633, 167797.370965106)
+    samples = [decode_report(bytes.fromhex('03040bff1200'), monotonic_s=t) for t in times]
+    assert tracker.add(samples[0]) is None
+    result = tracker.add(samples[1])
+    assert result.weight_g == pytest.approx(51.029141625)
+    assert result.samples == 2 and result.spread_g == 0
+    assert (result.start_monotonic_s, result.end_monotonic_s) == times
+
+
+@pytest.mark.parametrize('window,duration', [(1., .99), (.1, .0995), (10., 9.998)])
+def test_receipt_window_tolerance_rejects_short_duration(window, duration):
+    # Respect both limits: <= 1 ms and <= 0.1% of the configured window.
+    tracker = StabilityTracker(StabilityConfig(window_s=window, min_samples=2,
+                                               max_gap_s=window*2))
+    assert tracker.add(reading(0)) is None
+    assert tracker.add(reading(duration)) is None
+
+
+@pytest.mark.parametrize('constraint', ['weight', 'gap', 'unit', 'invalid_unit',
+                                      'moving', 'min_samples'])
+def test_receipt_window_tolerance_preserves_other_validity_constraints(constraint):
+    cfg = StabilityConfig(min_samples=3 if constraint=='min_samples' else 2,
+                          max_gap_s=.9995 if constraint=='gap' else 1.5)
+    tracker = StabilityTracker(cfg)
+    assert tracker.add(reading(0)) is None
+    options = {'weight': dict(value=103), 'unit': dict(unit=3, value=1, exponent=-1),
+               'invalid_unit': dict(unit=0), 'moving': dict(status=3)}
+    assert tracker.add(reading(.999970473, **options.get(constraint, {}))) is None
+
+
 def test_one_hz_hardware_can_accumulate_minimum_sample_count():
     tracker = StabilityTracker()
     assert tracker.add(reading(0)) is None
@@ -111,7 +171,8 @@ def test_observed_missing_unit_report_is_invalid_evidence_not_zero():
     assert tracker.add(reading(2.5)).weight_g == 100
 
 
-@pytest.mark.parametrize('interruption', ['moving', 'overload', 'under_zero', 'jump', 'gap', 'unit'])
+@pytest.mark.parametrize('interruption', ['moving', 'overload', 'under_zero', 'jump', 'gap',
+                                        'unit', 'resolution'])
 def test_stability_restarts_after_invalid_or_discontinuous_data(interruption):
     tracker = StabilityTracker()
     tracker.add(reading(0))
@@ -119,7 +180,8 @@ def test_stability_restarts_after_invalid_or_discontinuous_data(interruption):
     next_time = 1.
     values = {'moving': dict(status=3), 'overload': dict(status=6),
               'under_zero': dict(status=5), 'jump': dict(value=200),
-              'gap': {}, 'unit': dict(unit=3, value=1, exponent=-1)}
+              'gap': {}, 'unit': dict(unit=3, value=1, exponent=-1),
+              'resolution': dict(value=1000, exponent=-1)}
     if interruption == 'gap':
         next_time = 2.1
     assert tracker.add(reading(next_time, **values[interruption])) is None

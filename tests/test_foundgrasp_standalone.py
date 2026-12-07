@@ -38,7 +38,7 @@ def test_delegates_nms_topk_and_collision_to_original(with_refiner, common):
     assert detector.last_refiner_ms == (7 if with_refiner else None)
 
 
-def test_standalone_skips_extra_collision_and_extra_width_margin(monkeypatch):
+def test_standalone_keeps_native_collision_and_applies_execution_width_margin(monkeypatch):
     rows = np.zeros((3, 17))
     rows[:, 0] = [.9, .8, 0]
     rows[:, 1] = [.06, .10, .04]
@@ -50,7 +50,7 @@ def test_standalone_skips_extra_collision_and_extra_width_margin(monkeypatch):
     result, counts = postprocess.shared_filter(gg, None, None, cfg)
     assert len(result) == 1
     assert counts == {"detected": 3, "score_ok": 2, "width_ok": 1, "collision_free": 1}
-    assert postprocess.open_width_m(.06, cfg) == pytest.approx(.06)
+    assert postprocess.open_width_m(.06, cfg) == pytest.approx(.072)
     cfg["detector"]["name"] = "economicgrasp"
     assert postprocess.open_width_m(.06, cfg) == pytest.approx(.072)
 

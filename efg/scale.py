@@ -5,7 +5,7 @@ Input layout is verified against the M25 descriptor and USB HID POS 1.02 §4/6.2
 https://www.usb.org/sites/default/files/pos1_02.pdf
 Host receipt times are not hardware acquisition timestamps.
 """
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -24,6 +24,12 @@ import time
 VENDOR_ID = 0x0922
 PRODUCT_ID = 0x8009
 LOG_VERSION = 1
+
+# HID timestamps describe host receipt, not acquisition. Permit at most 1 ms
+# (and at most 0.1% of the window) at its duration boundary only. This never
+# relaxes weight spread, sample count, gaps, units or device status checks.
+_HOST_RECEIPT_WINDOW_TOLERANCE_S = .001
+_HOST_RECEIPT_WINDOW_TOLERANCE_FRACTION = .001
 
 
 class ScaleError(RuntimeError):
@@ -209,6 +215,9 @@ class StabilityTracker:
     """Same receipt-time window for live input and accelerated log replay."""
     def __init__(self, config=None):
         self.config = config or StabilityConfig()
+        self._minimum_duration_s = self.config.window_s - min(
+            _HOST_RECEIPT_WINDOW_TOLERANCE_S,
+            self.config.window_s * _HOST_RECEIPT_WINDOW_TOLERANCE_FRACTION)
         self._samples = deque()
         self._last_time = None
 
@@ -224,12 +233,13 @@ class StabilityTracker:
             self.reset()
             return None
         if self._samples and (now - self._samples[-1].monotonic_s > self.config.max_gap_s
-                              or sample.unit_code != self._samples[-1].unit_code):
+                              or (sample.unit_code, sample.exponent)
+                              != (self._samples[-1].unit_code, self._samples[-1].exponent)):
             self.reset()
         self._samples.append(sample)
         # Keep the observation immediately preceding the left window boundary.
         while (len(self._samples) > self.config.min_samples
-               and now - self._samples[1].monotonic_s >= self.config.window_s):
+               and now - self._samples[1].monotonic_s >= self._minimum_duration_s):
             self._samples.popleft()
         while len(self._samples) > 1:
             values = [s.weight_g for s in self._samples]
@@ -237,7 +247,7 @@ class StabilityTracker:
                 break
             self._samples.popleft()
         if (len(self._samples) < self.config.min_samples
-                or now - self._samples[0].monotonic_s < self.config.window_s):
+                or now - self._samples[0].monotonic_s < self._minimum_duration_s):
             return None
         values = [s.weight_g for s in self._samples]
         return StableWeight(statistics.median(values), max(values) - min(values), len(values),
@@ -245,7 +255,9 @@ class StabilityTracker:
 
 
 class _ScaleReader:
-    def read_stable(self, timeout_s=10., *, config=None, on_sample=None):
+    interruptible_stable_read = True
+
+    def read_stable(self, timeout_s=10., *, config=None, on_sample=None, check=None):
         """Start a fresh window; finite timeout includes all subsequent reads.
 
         Live reads drain previously queued input first. A host-side window cannot
@@ -257,16 +269,22 @@ class _ScaleReader:
         deadline = self.now() + timeout_s
         self.discard_pending()
         last_sample = None
+        statuses = Counter()
         while self.now() < deadline:
+            if check is not None:
+                check()
             remaining = deadline - self.now()
             if remaining <= 0:
                 break
             try:
-                sample = self.read(min(remaining, tracker.config.max_gap_s))
+                sample = self.read(min(remaining, tracker.config.max_gap_s,
+                                       .05 if check is not None else remaining))
             except ScaleTimeout:
-                tracker.reset()
+                # Short cancellation polls are not a gap between reports.
+                # StabilityTracker uses sample timestamps to detect real gaps.
                 continue
             last_sample = sample
+            statuses[sample.status] += 1
             if on_sample is not None:
                 on_sample(sample)
             if self.now() > deadline:
@@ -279,6 +297,17 @@ class _ScaleReader:
             # Observed with the LCD off, but not a definitive power-state bit.
             # Keep the reading invalid; never infer 0g from a missing unit.
             hint = ' — 단위 없는 보고 수신: 저울 LCD/전원을 확인하세요. 재기동 후에는 새 기준 무게가 필요합니다.'
+        elif last_sample is not None and last_sample.status == ScaleStatus.UNDER_ZERO:
+            # A constant negative report is not weight fluctuation. Preserve
+            # the existing rejection and timeout, but expose the device state.
+            raise ScaleTimeout(
+                f'저울 기준 무게 확보 실패 ({timeout_s:g}s): 마지막 보고 UNDER_ZERO '
+                f'(영점 아래 {last_sample.weight_g:.3f} g), '
+                f'UNDER_ZERO 수신 {statuses[ScaleStatus.UNDER_ZERO]}/{sum(statuses.values())}회 '
+                '— 음수 기준 무게를 채택하지 않았습니다. 저울의 영점/용기 상태를 확인하세요.')
+        elif last_sample is not None:
+            hint = (f' — 마지막 보고 {last_sample.status.name}, '
+                    f'weight_g={last_sample.weight_g}, 수신 {sum(statuses.values())}회')
         raise ScaleTimeout(f'No stable weight within {timeout_s:g}s{hint}')
 
     def __enter__(self):

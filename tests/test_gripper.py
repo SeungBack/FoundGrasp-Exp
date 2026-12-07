@@ -136,6 +136,23 @@ def make_ctl(monkeypatch, cfg=None, **fake_kwargs):
     return ctl, fake
 
 
+@pytest.mark.parametrize('final_width,opening_mm,raw_command',
+                         [(.05, 60., 500), (.09, 108., 900), (.10, 120., 1000)])
+def test_final_width_margin_reaches_pre_open_command(monkeypatch, final_width, opening_mm, raw_command):
+    from efg.config import load_config
+    from efg.execution_geometry import commanded_gap
+    from efg.postprocess import open_width_m
+    cfg = load_config()
+    ctl, fake = make_ctl(monkeypatch, cfg=cfg, pos=0)
+    opening = open_width_m(final_width, cfg)
+    assert ctl.begin_pre_open(opening)
+    # The physical command and floor/observed-finger geometry use the same gap;
+    # no second multiplier is added by the gripper driver.
+    assert fake.sent == [raw_command]
+    assert commanded_gap(opening, cfg) * 1000 == pytest.approx(opening_mm)
+    ctl.cancel_pre_open()
+
+
 @pytest.mark.parametrize("invert,expected", [(False, .025), (True, .075)])
 def test_visual_feedback_uses_existing_reads_only(monkeypatch, invert, expected):
     cfg = {"gripper": {**CFG["gripper"], "invert": invert}}
@@ -147,6 +164,33 @@ def test_visual_feedback_uses_existing_reads_only(monkeypatch, invert, expected)
     assert stamp <= time.monotonic()
     monkeypatch.setattr(fake, "read_status", lambda: pytest.fail("unexpected Modbus I/O"))
     assert ctl.visual_status == (width, stamp)
+
+
+@pytest.mark.parametrize("width_m,raw_target", [(.060, 500), (.100, 833), (.120, 1000)])
+def test_measured_tool_profile_commands_and_reports_the_same_gap(
+        monkeypatch, release_clock, width_m, raw_target):
+    from efg.config import load_config
+    ctl, fake = make_ctl(monkeypatch, cfg=load_config(), pos=0)
+    assert ctl.pre_open(width_m)
+    assert fake.sent == [raw_target]
+    # The feedback must use the same 0–120 mm calibration as the command.
+    assert ctl.visual_status[0] == pytest.approx(width_m, abs=.00012)
+
+
+def test_measured_tool_release_uses_feedback_gap_in_mm(monkeypatch, release_clock):
+    from efg.config import load_config
+    ctl, fake = make_ctl(monkeypatch, cfg=load_config(), pos=650)
+
+    def feedback():
+        # Start at 78 mm, then hold at 81.6 mm before reaching 84 mm.
+        raw = 650 if not fake.sent else (680 if release_clock[0] < .2 else 700)
+        return FakeStatus(raw)
+
+    monkeypatch.setattr(fake, "read_status", feedback)
+    # Predicted 70 mm < held 78 mm: release requires 78 + 5 = 83 mm.
+    assert ctl.release(.070)
+    assert release_clock[0] >= .2 + ctl.release_confirm_s
+    assert ctl.visual_status[0] == pytest.approx(.084)
 
 
 def test_connect_verifies_open(monkeypatch):
@@ -606,6 +650,9 @@ def test_release_full_stroke_replays_measured_endpoint_plateau(
 def test_release_replays_268_to_982_mm_with_92ma(monkeypatch, release_clock, invert):
     from efg.config import load_config
     cfg = load_config()
+    # These historical logs used a 100 mm calibration (raw ticks 268 -> 982).
+    # Keep their original units when replaying them after the tool remeasurement.
+    cfg['gripper']['stroke_mm'] = 100.
     cfg['gripper']['invert'] = invert
     ctl, fake = make_ctl(monkeypatch, cfg=cfg, pos=732 if invert else 268)
     fake.stop = Mock(wraps=fake.stop)

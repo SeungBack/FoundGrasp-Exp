@@ -81,6 +81,38 @@ def execute(s, plan, **kwargs):
     return motion.lift_and_transfer_blended(s.robot, plan, s.cfg, s.drop, **kwargs)
 
 
+def test_single_ascent_waits_at_upper_before_rechecking_joint_transfer(scene):
+    from scipy.spatial.transform import Rotation
+
+    s = scene
+    for pose in (s.start, s.pre, s.lift):
+        pose[:3, :3] = Rotation.from_euler('x', 180, degrees=True).as_matrix()
+    s.drop.update(escape_path='approach_axis', route_search=True,
+                  min_transfer_height_m=.25, lift_orientation='grasp')
+    plan = prepare_transfer(s.robot, s.pre, s.lift, s.cfg, s.drop,
+             escape_workspace=dict(workspace_x_m=[0., .6], workspace_y_m=[-.6, .6],
+                                   workspace_z_m=[0., .5], pre_grasp_offset_m=.1),
+             escape_check=lambda route: {'acceptable': True})
+    assert plan.single_ascent and not plan.continuous
+    s.upper = plan.upper
+    s.robot.get_tcp_pose.side_effect = lambda: (s.upper if actual(s) else s.start, None)
+    s.robot.get_joints_deg.side_effect = lambda: s.upper_joints if actual(s) else np.zeros(7)
+    s.writes.clear()
+    checked_starts = []
+
+    def observe(kind, kwargs):
+        if kind == 'joint' and kwargs['only_check_type']:
+            assert len(actual(s)) == 1
+            assert s.clock[0] >= s.drop['transfer_confirm_s']
+            checked_starts.append(s.robot.get_joints_deg())
+
+    s.hook = observe
+    assert execute(s, plan)
+    assert [(kind, kw['only_check_type']) for kind, _, kw in s.writes] == [
+        ('cartesian', 0), ('joint', 1), ('joint', 0)]
+    np.testing.assert_array_equal(checked_starts, [s.upper_joints])
+
+
 @pytest.mark.parametrize('overspeed', [False, True])
 def test_stopped_plan_is_checked_and_final_joint_rechecked_from_actual_upper(scene, overspeed):
     s = scene
@@ -116,6 +148,12 @@ def test_stopped_plan_is_checked_and_final_joint_rechecked_from_actual_upper(sce
     assert stages == ['Preparing joint transfer', 'Joint transfer']
     assert metrics['joint_speed_scale'] == 1.
     assert metrics['joint_speed_deg_s'] == plan.commands[-1].speed
+    assert len(metrics['submitted_commands']) == len(actual(s))
+    for record, (_, _, kwargs) in zip(metrics['submitted_commands'], actual(s)):
+        assert record['return_code'] == 0
+        assert record['command']['speed'] == kwargs['speed']
+        assert record['command']['acceleration'] == kwargs['mvacc']
+        assert record['command']['radius'] == kwargs['radius']
     assert 'failure_stage' not in metrics
     s.robot.arm.set_only_check_type.assert_not_called()
 
@@ -128,6 +166,117 @@ def test_no_joint_check_or_command_before_upper_arrival(scene):
     assert not execute(s, plan)
     assert [call[0] for call in s.writes] == ['cartesian', 'cartesian']
     s.robot.stop_motion.assert_called_once()
+
+
+def test_first_corner_connects_while_moving_but_joint_waits_for_upper(scene):
+    s = scene
+    s.cfg.update(retreat_blend_radius_mm=0, first_retreat_blend_radius_mm=10)
+    plan = prepare(s)
+    s.writes.clear()
+    s.arrival_at = .06
+    s.robot.arm.get_state.side_effect = lambda: (0, 1 if len(actual(s)) == 1 else 2)
+    def observe(kind, kwargs):
+        if not kwargs['only_check_type'] and len(actual(s)) == 2:
+            assert s.clock[0] == 0  # Successor queued without waiting at pre.
+        if kind == 'joint':
+            assert s.clock[0] >= s.arrival_at + s.drop['transfer_confirm_s'] - 1e-9
+    s.hook = observe
+    metrics = {}
+    assert execute(s, plan, metrics=metrics)
+    assert plan.commands[0].radius == 10
+    assert not plan.continuous
+    assert 'retreat_confirm_s' not in metrics
+    assert metrics['upper_confirm_s'] >= .04 - 1e-9
+    assert [(kind, kw['only_check_type']) for kind, _, kw in s.writes] == [
+        ('cartesian', 0), ('cartesian', 0), ('joint', 1), ('joint', 0)]
+
+
+@pytest.mark.parametrize('fault', ['c31', 'paused', 'read', 'j7', 'malformed', 'mode'])
+def test_blended_successor_is_not_queued_after_an_observed_fault(scene, fault):
+    s = scene
+    plan = prepare(s)
+    s.writes.clear()
+    def fault_after_first(kind, kwargs):
+        if kwargs['only_check_type'] == 0:
+            if fault == 'c31':
+                s.robot.arm.get_err_warn_code.return_value = 0, [31, 0]
+                s.robot.arm.get_state.return_value = 0, 5
+            elif fault == 'paused':
+                s.robot.arm.get_state.return_value = 0, 3
+            elif fault == 'read':
+                s.robot.arm.get_err_warn_code.return_value = -1, [0, 0]
+            elif fault == 'malformed':
+                s.robot.arm.get_err_warn_code.return_value = 0, None
+            elif fault == 'mode':
+                s.robot.arm.mode = 1
+            else:
+                s.robot.arm.get_servo_angle.return_value = 0, [0.] * 6 + [100.]
+    s.hook = fault_after_first
+    metrics = {}
+    assert not execute(s, plan, metrics=metrics)
+    assert len(actual(s)) == 1
+    assert len(metrics['submitted_commands']) == 1
+    assert metrics['failure_stage'] == '후퇴·상승 연결'
+    assert '미전송' in metrics['failure_message']
+    s.robot.arm.clean_error.assert_not_called()
+    s.robot.stop_motion.assert_called_once()
+
+
+def test_exact_stop_retreat_finishes_before_faster_rise_is_sent(scene):
+    s = scene
+    s.cfg.update(retreat_blend_radius_mm=0, approach_confirm_s=.04)
+    plan = prepare(s)
+    s.writes.clear()
+    retreat_arrival = .06
+    s.robot.get_tcp_pose.side_effect = lambda: (
+        s.upper if len(actual(s)) >= 2 else
+        s.pre if len(actual(s)) == 1 and s.clock[0] >= retreat_arrival else s.start, None)
+
+    def observe(kind, kwargs):
+        if len(actual(s)) >= 2:
+            assert s.clock[0] >= retreat_arrival + .04 - 1e-9
+
+    s.hook = observe
+    metrics = {}
+    assert execute(s, plan, metrics=metrics)
+    assert [kind for kind, _, _ in actual(s)] == ['cartesian', 'cartesian', 'joint']
+    assert actual(s)[0][2]['radius'] == -1
+    assert metrics['retreat_confirm_s'] >= .04 - 1e-9
+    s.robot.stop_motion.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['c31', 'stopped_short', 'pending', 'paused'])
+def test_failed_exact_stop_retreat_never_queues_rise_or_joint(scene, failure, capsys):
+    s = scene
+    s.cfg['retreat_blend_radius_mm'] = 0
+    plan = prepare(s)
+    s.writes.clear()
+    s.robot.arm.set_servo_angle.reset_mock()  # discard nonmoving preflight checks
+
+    def fault_after_first_move(kind, kwargs):
+        if kwargs['only_check_type'] == 0:
+            if failure == 'c31':
+                s.robot.arm.get_err_warn_code.return_value = 0, [31, 0]
+                s.robot.arm.get_state.return_value = 0, 5
+            elif failure == 'pending':
+                s.robot.arm.get_cmdnum.return_value = 0, 1
+            elif failure == 'paused':
+                s.robot.arm.get_state.return_value = 0, 3
+
+    s.hook = fault_after_first_move
+    if failure != 'stopped_short':
+        s.robot.get_tcp_pose.side_effect = lambda: (s.pre if actual(s) else s.start, None)
+    metrics = {}
+    assert not execute(s, plan, metrics=metrics)
+    assert len(actual(s)) == 1
+    assert metrics['failure_stage'] == '복귀 이동'
+    assert '상승·이송 미전송' in metrics['failure_message']
+    if failure == 'c31':
+        assert 'error=31' in metrics['failure_message']
+    s.robot.arm.set_servo_angle.assert_not_called()
+    s.robot.arm.clean_error.assert_not_called()
+    s.robot.stop_motion.assert_called_once()
+    assert '상승·이송 미전송' in capsys.readouterr().out
 
 
 def test_multi_waypoint_route_checks_joint_phase_after_all_cartesian_steps(scene):
@@ -190,17 +339,22 @@ def test_measured_j7_crossing_during_cartesian_rise_stops_before_upper(
     (9, [0.] * 7), (0, None), (0, [0.] * 6),
     (0, [0.] * 6 + [float('nan')]), (0, ['bad'] * 7),
 ])
-def test_unreadable_measured_joints_during_rise_block_joint_transfer(scene, capsys, reply):
+@pytest.mark.parametrize('phase', ['connection', 'rise'])
+def test_unreadable_measured_joints_block_next_phase(scene, capsys, reply, phase):
     s = scene
     plan = prepare(s)
     s.writes.clear()
     s.arrival_at = .2
-    s.robot.arm.get_servo_angle.return_value = reply
+    commands_before_fault = 1 if phase == 'connection' else 2
+    s.robot.arm.get_servo_angle.side_effect = lambda **kw: (
+        reply if len(actual(s)) >= commands_before_fault else (0, [0.] * 7))
     assert not execute(s, plan)
     assert s.clock[0] < s.arrival_at
-    assert [kind for kind, _, _ in s.writes] == ['cartesian', 'cartesian']
+    assert [kind for kind, _, _ in s.writes] == ['cartesian'] * commands_before_fault
     s.robot.stop_motion.assert_called_once()
-    assert '상승 중 실제 관절 판독 오류' in capsys.readouterr().out
+    message = ('후퇴·상승 연결 관절 판독 오류' if phase == 'connection'
+               else '상승 중 실제 관절 판독 오류')
+    assert message in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('boundary', [-89., 90.])
@@ -504,7 +658,17 @@ def test_native_c31_diagnostic_precedes_stop_and_never_masks_failure(
         }[reply]
 
     s.robot.arm.get_c31_error_info.side_effect = diagnostic
-    assert not execute(s, plan)
+    metrics = {}
+    assert not execute(s, plan, metrics=metrics)
+    snapshot = metrics['fault_snapshot']
+    assert snapshot['error'] == 31 and snapshot['warning'] == 14
+    assert ('실측 TCP mm/deg' if fault_after == 2 else 'tcp_mm_deg_reply') in snapshot
+    if reply == 'ok':
+        assert snapshot['native_fault_info'] == [2, 4.5, 8.25]
+    else:
+        assert 'native_query_error' in snapshot
+    import json
+    json.dumps(metrics, allow_nan=False)  # Fault details can reach the real runner journal.
     assert len(actual(s)) == fault_after
     assert s.events == ['diagnostic', 'stop']
     s.robot.arm.get_c31_error_info.assert_called_once_with()

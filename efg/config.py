@@ -1,4 +1,4 @@
-"""설정 로드 — 단일 YAML(configs/default.yaml) + 상속(base) + CLI 오버라이드.
+"""설정 로드 — 단일 YAML(configs/base.yaml) + 상속(base) + CLI 오버라이드.
 
 - `base: other.yaml` 키가 있으면 그 파일을 먼저 읽고 위에 덮어쓴다 (비교 실험용
   설정 파일이 기본값을 통째로 복사하지 않도록). null 값은 "미설정"으로 보고
@@ -119,7 +119,7 @@ def set_yaml_line(path, key, value):
 def add_config_args(ap):
     """argparse에 --config / --set 공통 인자 추가 (run.py·scripts 공용)."""
     ap.add_argument("--config", default=None,
-                    help="설정 파일 (기본 configs/default.yaml)")
+                    help="설정 파일 (기본 configs/base.yaml)")
     ap.add_argument("--set", metavar="KEY=VALUE", action="append", default=[],
                     help="설정 항목 일시 변경 (반복 가능, 예: --set live.enabled=false)")
     ap.add_argument("--grasp-detector", default=None,

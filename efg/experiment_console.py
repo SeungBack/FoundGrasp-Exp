@@ -65,6 +65,21 @@ def json_lines(path):
     return records
 
 
+def console_event(event):
+    """Keep progress history small; full trial versions live in the runner journal."""
+    if event.get("type") != "trial":
+        return event
+    data = event.get("data", {})
+    summary = {key: data[key] for key in (
+        "id", "executed", "status", "reason", "delta", "baseline", "postWeight",
+        "threshold", "duration", "observation_only", "timing_total_s", "timing_complete",
+    ) if key in data}
+    metadata = data.get("metadata", {})
+    summary["metadata"] = {key: metadata[key] for key in ("cycle", "inference_retry")
+                           if key in metadata}
+    return {**event, "data": summary, "payload_detail": "summary"}
+
+
 class ConsoleError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -112,6 +127,13 @@ class ConsoleService:
                 if run["backend"] != self.backend:
                     continue
                 self.runs[run["run_id"]] = run
+                # Old snapshots duplicated every complete trial update. Only
+                # compact versions that still have their authoritative journal.
+                journal_sequences = {event.get("seq") for event in json_lines(
+                    path.parent / "runner_events.jsonl") if event.get("type") == "trial"}
+                run["events"] = [console_event(event) if event.get("type") == "trial"
+                                 and event.get("seq") in journal_sequences else event
+                                 for event in run["events"]]
                 self._ingest(run)
                 if run["status"] in BUSY:
                     if run.get("runner_finished"):
@@ -135,7 +157,8 @@ class ConsoleService:
         if set(raw) - allowed:
             raise ConsoleError(400, "지원하지 않는 실행 설정입니다")
         model, mode = raw.get("model"), raw.get("mode", "once")
-        if model not in {m["id"] for m in MODELS} or mode not in {"inference", "once", "continuous"}:
+        if (not isinstance(model, str) or model not in {m["id"] for m in MODELS} or
+                not isinstance(mode, str) or mode not in {"inference", "once", "continuous"}):
             raise ConsoleError(400, "모델 또는 실행 모드를 확인하세요")
         threshold = raw.get("min_increase_g", 1)
         if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or not 0 < threshold <= 1000:
@@ -153,7 +176,7 @@ class ConsoleService:
                 raise ConsoleError(400, "종료 조건은 양의 정수 또는 비워 둔 값이어야 합니다")
             checked[key] = value
         scenario = raw.get("scenario", "normal")
-        if scenario not in {"normal", "no_candidates", "scale_error", "unit_changed"}:
+        if not isinstance(scenario, str) or scenario not in {"normal", "no_candidates", "scale_error", "unit_changed"}:
             raise ConsoleError(400, "알 수 없는 시나리오입니다")
         if self.backend == "hardware" and scenario != "normal":
             raise ConsoleError(400, "실제 장비 실행에는 예시 시나리오를 적용할 수 없습니다")
@@ -194,7 +217,7 @@ class ConsoleService:
             if seq <= run.get("runner_seq", 0):
                 continue
             run["runner_seq"] = seq
-            run["events"].append(event)
+            run["events"].append(console_event(event))
             kind, data = event.get("type"), event.get("data", {})
             if kind == "state":
                 run.update({k: data[k] for k in ("phase", "message") if k in data})
@@ -229,13 +252,17 @@ class ConsoleService:
                 changed = True
         return changed
 
-    def _interrupt(self, run, code, message):
+    @staticmethod
+    def _resolve_interrupted_trials(run, message):
         for trial in run["trials"]:
             if trial.get("status") == "pending":
                 # An abrupt process loss can occur between ACK and its journal write.
                 if trial.get("executed") is not True:
                     trial["executed"] = None
                 trial.update(status="unresolved", reason=message)
+
+    def _interrupt(self, run, code, message):
+        self._resolve_interrupted_trials(run, message)
         run.update(status="interrupted", reason=code, message=message,
                    ended_at=now(), fault={"code": code, "message": message})
         self._event(run, "interrupted", run["fault"])
@@ -248,17 +275,52 @@ class ConsoleService:
                    message=finished.get("message", finished.get("reason", "실행 종료")))
         for item in run["equipment"].values():
             if item.get("status") in ("ready", "connected", "connecting"):
-                item.update(status="disconnected", message="실행 종료로 연결 해제 · 다음 시작 시 재검사")
+                item.update(status="released", message="실행 종료 · 다음 시작 시 연결·초기화")
+
+    def _former_runner_alive(self, run):
+        """Recognize a former Linux worker without trusting a possibly reused PID."""
+        pid = run.get("pid")
+        if type(pid) is not int or pid <= 0:
+            return False
+        try:
+            proc = Path("/proc") / str(pid)
+            # A zombie no longer owns equipment, though kill(pid, 0) succeeds.
+            stat = (proc / "stat").read_text()
+            if stat.rsplit(")", 1)[1].split()[0] in {"Z", "X"}:
+                return False
+            args = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            expected = [b"-m", b"efg.experiment_runner", b"--run-dir",
+                        os.fsencode(self._path(run)), b"--backend", self.backend.encode()]
+            return any(args[i:i + len(expected)] == expected for i in range(len(args)))
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        except (OSError, IndexError):
+            # If the OS cannot establish termination, keep controls locked.
+            return True
+
+    def _busy(self):
+        return (self._process is not None or self._health is not None or
+                any(r.get("recovering") for r in self.runs.values()))
 
     def _pump(self):
         for recovering in self.runs.values():
-            if recovering.get("recovering") and self._ingest(recovering):
+            if recovering.get("recovering"):
+                changed = self._ingest(recovering)
                 # Retain the restart gate, but recover authoritative late results
                 # from a former runner that is finishing its current attempt.
-                if recovering.get("runner_finished"):
+                if not self._former_runner_alive(recovering):
+                    # Drain once more after exit; the final event may have landed
+                    # between the first read and the process check.
+                    self._ingest(recovering)
+                    self._resolve_interrupted_trials(
+                        recovering, "이전 실행기가 종료되어 시도의 완료 여부를 확인할 수 없습니다.")
                     recovering["recovering"] = False
+                    recovering["status"] = "interrupted"
+                    recovering["phase"] = "stopped"
                     recovering["ended_at"] = recovering.get("runner_ended_at") or recovering["ended_at"]
-                self._save(recovering)
+                    changed = True
+                if changed:
+                    self._save(recovering)
         if self._process is not None:
             run = self.runs[self.active_run_id]
             changed = self._ingest(run)
@@ -282,6 +344,7 @@ class ConsoleService:
     @staticmethod
     def _pending(run):
         return [t["id"] for t in run["trials"] if t.get("executed") is True and
+                not t.get("observation_only", False) and
                 not t.get("reviews") and (t.get("status") == "unresolved" or
                 (t.get("status") == "failure" and run["config"]["confirm_failures"]))]
 
@@ -299,7 +362,7 @@ class ConsoleService:
                 run["events"] = run["events"][-100:]
             runs = [{k: r.get(k) for k in ("run_id", "status", "started_at", "ended_at")} |
                     {"model": r["config"]["model"]} for r in sorted(self.runs.values(), key=lambda r: r["started_at"], reverse=True)]
-            return dict(backend=self.backend, connected=True, busy=self._process is not None or self._health is not None,
+            return dict(backend=self.backend, connected=True, busy=self._busy(),
                         checking_equipment=self._health is not None, token=self.token,
                         active_run_id=self.active_run_id, runs=runs, run=run,
                         defaults=copy.deepcopy(self.defaults), models=MODELS, equipment=copy.deepcopy(self.equipment))
@@ -309,14 +372,16 @@ class ConsoleService:
         cfg.setdefault("detector", {})["name"] = settings["model"]
         if settings["model"] == "foundgrasp":
             cfg["detector"].setdefault("foundgrasp", {}).setdefault("refiner", {})["enabled"] = True
-        cfg.setdefault("scale_pilot", {}).update(enabled=True, min_increase_g=settings["min_increase_g"])
+        scale = cfg.setdefault("scale_pilot", {})
+        scale.setdefault("enabled", True)
+        scale["min_increase_g"] = settings["min_increase_g"]
         cfg.setdefault("output", {}).update(dir=str(run_dir / "artifacts"), save_cycles=True)
         cfg["_console"] = dict(mode=settings["mode"], confirm_failures=settings["confirm_failures"],
                                limits=settings["limits"], scenario=settings["scenario"], parent_pid=os.getpid())
         return cfg
 
     def _start(self, payload):
-        if self._process or self._health:
+        if self._busy():
             raise ConsoleError(409, "현재 실행 또는 장비 확인이 끝난 뒤 시작하세요")
         if payload.get("run_id") is not None and payload["run_id"] != self.active_run_id:
             raise ConsoleError(409, "현재 실행 상태를 새로 불러온 뒤 시작하세요")
@@ -359,21 +424,22 @@ class ConsoleService:
 
     def _get_run(self, payload, *, current=True):
         run_id = payload.get("run_id")
-        if run_id not in self.runs:
+        if not isinstance(run_id, str) or run_id not in self.runs:
             raise ConsoleError(404, "실행 ID를 확인하세요")
         if current and run_id != self.active_run_id:
             raise ConsoleError(409, "이전 실행에는 제어 명령을 보낼 수 없습니다")
         return self.runs[run_id]
 
     def _review(self, payload):
-        if self._process or self._health:
+        if self._busy():
             raise ConsoleError(409, "현재 실행이 종료된 뒤 검토하세요")
         run = self._get_run(payload, current=False)
         trial = next((t for t in run["trials"] if t["id"] == payload.get("trial_id")), None)
         if not trial or trial.get("executed") is not True or trial.get("status") not in {"success", "failure", "unresolved"}:
             raise ConsoleError(409, "실제로 실행한 완료 시도만 도착 여부를 검토할 수 있습니다")
         decision, reason = payload.get("decision"), payload.get("reason")
-        if decision not in {"success", "failure", "defer"} or not isinstance(reason, str) or not reason.strip() or len(reason) > 240:
+        if (not isinstance(decision, str) or decision not in {"success", "failure", "defer"} or
+                not isinstance(reason, str) or not reason.strip() or len(reason) > 240):
             raise ConsoleError(400, "판단과 240자 이내의 확인 근거를 입력하세요")
         review = dict(review_id=len(trial.get("reviews", [])) + 1, run_id=run["run_id"],
                       trial_id=trial["id"], decision=decision, reason=reason.strip(),
@@ -385,34 +451,44 @@ class ConsoleService:
         self._save(run)
         return {"run_id": run["run_id"]}
 
-    def _check_equipment(self, payload):
-        if self._process or self._health:
+    def _check_equipment(self, payload, *, acknowledge_robot_warning=None):
+        if self._busy():
             raise ConsoleError(409, "실행 중에는 별도의 장비 연결을 만들 수 없습니다")
         run = self._get_run(payload) if payload.get("run_id") else None
         if run and self._pending(run):
             raise ConsoleError(409, "미답변 판정을 먼저 기록하세요")
+        if acknowledge_robot_warning is not None:
+            robot = (run["equipment"] if run else self.equipment).get("robot", {})
+            if (acknowledge_robot_warning != 14 or robot.get("status") != "warning" or
+                    robot.get("error_code") != 0 or robot.get("warn_code") != 14):
+                raise ConsoleError(409, "장비 상태 확인으로 로봇 경고 14를 먼저 확인하세요")
         health_id = "check_" + uuid.uuid4().hex
         path = self.output_dir / health_id
         settings = run["config"] if run else self.defaults
         if payload.get("config") is not None and not (run and run.get("fault")):
             settings = self.validate_config(payload["config"])
+        if acknowledge_robot_warning is not None and settings["mode"] == "inference":
+            raise ConsoleError(409, "로봇을 사용하는 실행 모드에서 경고 확인·해제를 요청하세요")
         path.mkdir()
         cfg = self._resolved_config(settings, path)
+        if acknowledge_robot_warning is not None:
+            cfg["_console"]["acknowledge_robot_warning"] = acknowledge_robot_warning
         atomic_json(path / "config.json", cfg)
         log = (path / "check.log").open("ab", buffering=0)
         try:
             process = subprocess.Popen([self.python, "-u", "-m", "efg.console_health",
                 "--directory", str(path), "--backend", self.backend], cwd=ROOT,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        except OSError:
+        except OSError as exc:
             log.close()
-            raise
+            raise ConsoleError(503, f"장비 확인 실행기를 시작할 수 없습니다: {exc}") from exc
         self._health = dict(process=process, path=path, log=log, run_id=run["run_id"] if run else None,
                             started=time.monotonic())
         self.equipment = {k: {"status": "checking", "message": "움직임 없이 연결·상태 확인 중"} for k in self.equipment}
         if run:
             run["equipment"] = copy.deepcopy(self.equipment)
-            self._event(run, "equipment_check_requested", {"config": settings})
+            self._event(run, "equipment_check_requested", {
+                "config": settings, "acknowledge_robot_warning": acknowledge_robot_warning})
             self._save(run)
         return {"run_id": run["run_id"] if run else None}
 
@@ -422,7 +498,10 @@ class ConsoleService:
             return
         if time.monotonic() - job["started"] > 90 and job["process"].poll() is None:
             # The read-only probe has its own session; include its camera child.
-            os.killpg(job["process"].pid, signal.SIGKILL)
+            try:
+                os.killpg(job["process"].pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The read-only probe exited between poll and killpg.
         if job["process"].poll() is None:
             return
         try:
@@ -471,18 +550,21 @@ class ConsoleService:
             self._commands[command_id] = entry
             try:
                 action = payload.get("action")
+                if not isinstance(action, str):
+                    raise ConsoleError(400, "지원하지 않는 명령입니다")
                 if action == "start":
                     result = self._start(payload)
                 elif action in {"stop_after_attempt", "abort"}:
                     run = self._get_run(payload)
-                    if not self._process:
+                    if not self._process and not run.get("recovering"):
                         raise ConsoleError(409, "실행 중인 시도가 없습니다")
                     control_path = self._path(run) / "control.json"
                     control = json.loads(control_path.read_text())
                     control["stop_after_attempt"] = True
                     control["abort"] = control.get("abort", False) or action == "abort"
                     atomic_json(control_path, control)
-                    run["status"] = "stopping"
+                    if self._process:
+                        run["status"] = "stopping"
                     self._event(run, action, {"message": "실행기에 정지 요청 전달"})
                     self._save(run)
                     result = {"run_id": run["run_id"]}
@@ -490,6 +572,8 @@ class ConsoleService:
                     result = self._review(payload)
                 elif action == "check_equipment":
                     result = self._check_equipment(payload)
+                elif action == "acknowledge_robot_warning":
+                    result = self._check_equipment(payload, acknowledge_robot_warning=14)
                 else:
                     raise ConsoleError(400, "지원하지 않는 명령입니다")
                 entry["result"] = {"ok": True, **result}
@@ -505,7 +589,22 @@ class ConsoleService:
         with self._lock:
             self._pump()
             run = self._get_run({"run_id": run_id}, current=False)
-            return {"schema_version": 1, "exported_at": now(), "run": copy.deepcopy(run),
+            exported = copy.deepcopy(run)
+            journal_path = self._path(run) / "runner_events.jsonl"
+            journal = {event.get("seq"): event for event in json_lines(journal_path)
+                       if event.get("type") == "trial"}
+            missing = []
+            for index, event in enumerate(exported["events"]):
+                if event.get("type") == "trial" and event.get("payload_detail") == "summary":
+                    original = journal.get(event.get("seq"))
+                    if original is None:
+                        missing.append(event.get("seq"))
+                    else:
+                        exported["events"][index] = original
+            return {"schema_version": 1, "exported_at": now(), "run": exported,
+                    "audit": {"runner_events_journal": str(journal_path),
+                              "historical_trial_events": "partially_available" if missing else "complete",
+                              "missing_trial_event_sequences": missing},
                     "resolved_config": json.loads((self._path(run) / "config.json").read_text())}
 
     def log(self, run_id):
@@ -537,11 +636,17 @@ class ConsoleService:
             self._pump()
             if self._health:
                 if self._health["process"].poll() is None:
-                    os.killpg(self._health["process"].pid, signal.SIGTERM)
+                    try:
+                        os.killpg(self._health["process"].pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
                     try:
                         self._health["process"].wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        os.killpg(self._health["process"].pid, signal.SIGKILL)
+                        try:
+                            os.killpg(self._health["process"].pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                         self._health["process"].wait(timeout=2)
                 self._health["log"].close()
                 self._health = None
@@ -631,3 +736,24 @@ def make_server(service, host="127.0.0.1", port=8766):
                 self._json(500, {"error": "명령 처리 중 오류가 발생했습니다. 현재 상태와 서버 로그를 확인하세요"})
 
     return ThreadingHTTPServer((host, port), Handler)
+
+
+def serve_console(config, *, simulate=False, port=8766, output_dir=None):
+    """Serve the GUI without connecting equipment until an explicit command."""
+    backend = "simulated" if simulate else "hardware"
+    output = output_dir or ROOT / "outputs" / ("console_simulated" if simulate else "console")
+    service = ConsoleService(config, output, backend=backend)
+    server = None
+    try:
+        server = make_server(service, port=port)
+        print(f"실험 콘솔: http://127.0.0.1:{server.server_port}/", flush=True)
+        print("모의 실행 · 장비 미연결" if simulate else "실제 장비 모드 · 화면에서 시작을 눌러야 장비를 연결합니다", flush=True)
+        print(f"자동 저장: {service.output_dir}", flush=True)
+        server.serve_forever(poll_interval=.25)
+    except KeyboardInterrupt:
+        print("\n콘솔 종료 · 진행 중인 시도는 판정을 마친 뒤 정지 요청")
+    finally:
+        if server:
+            server.server_close()
+        service.close()
+    return 0

@@ -1,4 +1,4 @@
-"""Process-isolated experiment runner used by the local operation console.
+"""Shared experiment runner for run.py and the local operation console.
 
 The JSONL journal is the durable interface. The hardware adapter calls the same
 ``demo.run`` as the CLI; simulated runs never import the robot/camera stack.
@@ -13,7 +13,10 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import time
+
+from .timing import CycleTiming
 
 
 def timestamp():
@@ -111,6 +114,7 @@ class RunnerController:
         self._finalized = set()
         self._delivery_seen = set()
         self._started = {}
+        self._timings = {}
         self._next_id = 1
         self._failure_streak = 0
         self._no_candidate_streak = 0
@@ -146,7 +150,13 @@ class RunnerController:
     @property
     def abort_requested(self):
         self.poll()
-        return self._control.get('abort', False)
+        aborted = self._control.get('abort', False)
+        if aborted:
+            # Motion/measurement guards may exit without another should_stop
+            # check. Preserve the explicit command before cleanup finalizes an
+            # unmeasured trial and proposes review_required as the run reason.
+            self.reason = 'abort_requested'
+        return aborted
 
     @property
     def should_stop(self):
@@ -180,6 +190,7 @@ class RunnerController:
             'Preparing transfer': '이송 경로 확인',
             'Returning for replanning': '경로 재선정을 위한 복귀',
             'Closing gripper': '그리퍼 닫기',
+            'Waiting for baseline': '닫기 전 기준 무게 확인',
             'Reopening / retracting': '그리퍼 개방 · 후퇴',
             'Retreat / rise / transfer': '후퇴 · 상승 · 이송',
             'Retreat / rise / stop / transfer': '후퇴 · 상승 · 정지 확인 · 이송',
@@ -205,9 +216,42 @@ class RunnerController:
             delta=None, baseline=None, postWeight=None,
             threshold=self.cfg.get('scale_pilot', {}).get('min_increase_g'),
             duration=None, metadata=metadata or {},
+            timing={}, timing_total_s=0., timing_scope='scan_to_release',
+            timing_complete=False, timing_details={},
         )
+        self._timings[trial_id] = CycleTiming(stage='캡처·안정화')
         self.publish(trial_id)
         return trial_id
+
+    def _publish_timing(self, trial_id):
+        timer = self._timings[trial_id]
+        self.trials[trial_id].update(timing=dict(timer.durations),
+                                    timing_total_s=timer.elapsed,
+                                    timing_details=dict(timer.details))
+        self.publish(trial_id)
+
+    def timing_mark(self, stage):
+        timer = self._timings.get(self.current_id)
+        if timer is not None and not timer.finished:
+            timer.mark(stage)
+            self._publish_timing(self.current_id)
+
+    def timing_detail(self, label, seconds, *, trial_id=None):
+        # An overlapped post measurement belongs to its original trial, even
+        # after the next frame's trial became current or this timer finished.
+        trial_id = self.current_id if trial_id is None else trial_id
+        timer = self._timings.get(trial_id)
+        if timer is not None:
+            timer.detail(label, seconds)
+            self._publish_timing(trial_id)
+
+    def finish_timing(self, *, complete=False, trial_id=None):
+        trial_id = self.current_id if trial_id is None else trial_id
+        timer = self._timings.get(trial_id)
+        if timer is not None and not timer.finished:
+            timer.finish()
+            self.trials[trial_id]['timing_complete'] = complete
+            self._publish_timing(trial_id)
 
     def metadata(self, values):
         return dict(values, console_trial_id=self.current_id)
@@ -239,28 +283,32 @@ class RunnerController:
             trial['executed'] = True
         self.publish(self.current_id)
 
-    def complete(self, status, reason, *, trial_id=None, executed=False, **values):
+    def complete(self, status, reason, *, trial_id=None, executed=False,
+                 observation_only=False, **values):
         trial_id = self.current_id if trial_id is None else trial_id
         if trial_id is None:
             return
         trial = self.trials[trial_id]
         if trial_id in self._finalized:
             return
+        self.finish_timing(trial_id=trial_id)
         trial.update(status=status, reason=reason, executed=executed,
+                     observation_only=observation_only,
                      duration=max(0., time.monotonic() - self._started[trial_id]), **values)
         trial['automatic'] = dict(status=status, executed=executed, reason=reason,
                                   delta_g=trial['delta'], baseline_g=trial['baseline'],
                                   post_g=trial['postWeight'], threshold_g=trial['threshold'])
         self._finalized.add(trial_id)
         if executed is True:
-            self._failure_streak = self._failure_streak + 1 if status == 'failure' else 0
+            self._failure_streak = (self._failure_streak + 1
+                                    if status == 'failure' and not observation_only else 0)
         self._no_candidate_streak = (self._no_candidate_streak + 1
                                      if status in ('nocandidate', 'planning_failed') else 0)
         self.publish(trial_id)
         next_reason = None
-        if status == 'unresolved':
+        if status == 'unresolved' and not observation_only:
             next_reason = 'review_required'
-        elif self.confirm_failures and status == 'failure' and executed is True:
+        elif self.confirm_failures and status == 'failure' and executed is True and not observation_only:
             next_reason = 'failure_review_required'
         elif self._limit_reached('max_consecutive_failures', self._failure_streak):
             next_reason = 'max_consecutive_failures'
@@ -274,6 +322,18 @@ class RunnerController:
         # cause when finalizing a later, vision-only overlapped trial.
         if self.reason is None:
             self.reason = next_reason
+
+    def without_scale(self, outcome, reason):
+        """Finish a control attempt without inventing a delivery verdict."""
+        if self.current_id is None:
+            return
+        executed = self.trials[self.current_id]['executed']
+        self.annotate(delivery_measurement='disabled', control_outcome=outcome,
+                      control_reason=reason)
+        status = ('unmeasured' if executed is True else
+                  'unresolved' if executed is None else 'nonexecuted')
+        self.complete(status, 'scale_disabled', executed=executed,
+                      threshold=None)
 
     def delivery(self, measured):
         pilot_id = measured.get('trial_id')
@@ -295,6 +355,8 @@ class RunnerController:
         else:
             status = 'success' if arrived else 'failure'
         self.complete(status, measured.get('reason'), trial_id=trial_id, executed=executed,
+                      observation_only=(self.cfg.get('scale_pilot', {}).get('required', True) is False
+                                        and executed is not None),
                       delta=measured.get('delta_g'),
                       baseline=(measured.get('baseline') or {}).get('weight_g'),
                       postWeight=(measured.get('post') or {}).get('weight_g'),
@@ -342,6 +404,7 @@ def _wait(controller, seconds):
 def run_simulated(controller):
     """Deterministic operation/arrival demo; no device stack is imported."""
     cfg = controller.cfg
+    observation_only = cfg.get('scale_pilot', {}).get('required', True) is False
     settings = cfg.get('_console', {})
     delay = settings.get('simulated_step_seconds', .22)
     if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay < 0:
@@ -352,9 +415,15 @@ def run_simulated(controller):
     for device in ('camera', 'detector', 'robot', 'gripper', 'scale'):
         controller.equipment(device, 'simulated', '시뮬레이션 · 실제 장비 미연결')
     weight = 0.
+    timing_labels = {
+        'capture': '캡처·안정화', 'inference': '추론·시각화',
+        'planning': '파지 선정·경로 계획', 'approach': '접근(폭 조절 병행)',
+        'close': '파지 닫힘', 'transfer': '복귀·상승·이송', 'release': '개방',
+    }
     while not controller.should_stop:
         trial_id = controller.begin({'simulated': True, 'model': cfg.get('detector', {}).get('name')})
         for phase in ('capture', 'inference', 'planning'):
+            controller.timing_mark(timing_labels[phase])
             controller.phase(phase)
             if not _wait(controller, delay):
                 break
@@ -369,21 +438,32 @@ def run_simulated(controller):
         controller.baseline({'weight_g': weight})
         aborted = False
         for phase in ('approach', 'close', 'transfer', 'release', 'weighing'):
+            if phase == 'weighing':
+                controller.finish_timing(complete=True)
+                measurement_started = time.monotonic()
+            else:
+                controller.timing_mark(timing_labels[phase])
             controller.phase(phase)
             if phase == 'close':
                 controller.close_event('requested')
                 controller.close_event('acknowledged', True)
-            if not _wait(controller, delay):
+            completed = _wait(controller, delay)
+            if phase == 'weighing':
+                controller.timing_detail('저울 사후 측정', time.monotonic() - measurement_started)
+            if not completed:
                 aborted = True
                 break
         if aborted:
             controller.reason = 'abort_requested'
-            controller.problem('interrupted', '소프트웨어 중단 후 장비 상태를 확인하세요.')
+            # The simulated operation has stopped. As with a confirmed idle
+            # hardware cancellation, only an unfinished verdict needs review.
+            controller.phase('stopped', '중단 요청으로 실행을 마쳤습니다.')
             break
         if scenario in ('scale_error', 'unit_changed'):
             code = 'post_measurement_error' if scenario == 'scale_error' else 'unit_or_resolution_changed'
-            controller.complete('unresolved', code, executed=True)
-            controller.problem(code, '저울 상태를 확인한 뒤 다시 시작하세요.')
+            controller.complete('unresolved', code, executed=True, observation_only=observation_only)
+            if scenario == 'scale_error' and not observation_only:
+                controller.problem(code, '저울 상태를 확인한 뒤 다시 시작하세요.')
         else:
             delta = 0. if trial_id % 4 == 0 else [18.6, 35.1, 24.3][(trial_id - 1) % 3]
             before = weight
@@ -391,31 +471,29 @@ def run_simulated(controller):
             detected = delta >= float(cfg.get('scale_pilot', {}).get('min_increase_g', 1))
             controller.complete('success' if detected else 'failure',
                                 'increase_detected' if detected else 'below_detection_threshold',
-                                executed=True, delta=delta, baseline=before, postWeight=weight)
+                                executed=True, delta=delta, baseline=before, postWeight=weight,
+                                observation_only=observation_only)
     controller.finalize_pending()
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run-dir', required=True, type=Path)
-    parser.add_argument('--backend', required=True, choices=('hardware', 'simulated'))
-    args = parser.parse_args(argv)
-    cfg = json.loads((args.run_dir / 'config.json').read_text(encoding='utf-8'))
-    writer = EventWriter(args.run_dir / 'runner_events.jsonl')
+def run_experiment(cfg, run_dir, *, backend='hardware', auto=True):
+    """Apply shared limits and journaling to an already resolved configuration."""
+    if backend not in ('hardware', 'simulated'):
+        raise ValueError(f'Unknown execution backend: {backend}')
+    writer = EventWriter(Path(run_dir) / 'runner_events.jsonl')
     controller = None
     exit_code = 0
     try:
-        controller = RunnerController(cfg, args.run_dir, writer.emit)
+        controller = RunnerController(cfg, run_dir, writer.emit)
         controller.phase('initializing', '실행기 준비 중')
-        if args.backend == 'simulated':
+        if backend == 'simulated':
             run_simulated(controller)
         else:
-            if controller.mode != 'inference' and not cfg.get('scale_pilot', {}).get('enabled'):
-                raise ValueError('장비 파지 실행은 scale_pilot.enabled=true가 필요합니다.')
             from .demo import run
-            run(cfg, auto=True, dry_run=controller.mode == 'inference', controller=controller)
+            run(cfg, auto=auto, dry_run=controller.mode == 'inference', controller=controller)
     except BaseException as exc:
         exit_code = 1
+        print(f'\n[실행 실패] {type(exc).__name__}: {exc}', file=sys.stderr)
         if controller is not None:
             controller.problem(type(exc).__name__, str(exc) or type(exc).__name__)
         else:
@@ -430,6 +508,15 @@ def main(argv=None):
             writer.emit('finished', reason='error', fault=dict(code='configuration_error', message='실행 설정 오류'))
         writer.close()
     return exit_code
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run-dir', required=True, type=Path)
+    parser.add_argument('--backend', required=True, choices=('hardware', 'simulated'))
+    args = parser.parse_args(argv)
+    cfg = json.loads((args.run_dir / 'config.json').read_text(encoding='utf-8'))
+    return run_experiment(cfg, args.run_dir, backend=args.backend)
 
 
 if __name__ == '__main__':

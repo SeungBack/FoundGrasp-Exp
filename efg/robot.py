@@ -11,30 +11,144 @@ import numpy as np
 
 from .se3 import inv_se3, pose_delta, xarm_pose_to_se3
 from .console import row
+from .robot_status import RobotSetupError, controller_diagnostic, controller_fault_detail
+from .motion_evidence import attach_motion_evidence
 
 
 class XArm7:
     def __init__(self, ip):
         from xarm.wrapper import XArmAPI
 
-        self.arm = XArmAPI(ip, is_radian=True)
+        self.arm = XArmAPI(ip, is_radian=True, do_not_open=True)
         self._motion_initialized = False
         self._last_ik_failure = None
-        self.arm.clean_warn()
-        self.arm.clean_error()
-
-        # tcp_offset property: [x,y,z (mm), r,p,y (rad, is_radian=True 기준)]
-        self.tcp_offset = [float(v) for v in self.arm.tcp_offset]
-        self.T_flange_tcp = xarm_pose_to_se3(self.tcp_offset)
+        self.motion_evidence = None
+        try:
+            underlying = self.arm._arm
+            if (not callable(getattr(underlying, "clean_warn", None))
+                    or not callable(getattr(underlying, "clean_error", None))
+                    or not hasattr(underlying, "_first_report_over")):
+                raise RobotSetupError("SDK 초기 보고 확인을 지원하지 않습니다. xArm SDK 인터페이스를 확인하세요")
+            # SDK 1.18.4 clears warnings in _check_version during connect.
+            # Preserve existing faults; do not make a faulted arm appear ready
+            # only until its servo error relatches during TCP configuration.
+            clean_warn, clean_error = underlying.clean_warn, underlying.clean_error
+            underlying.clean_warn = lambda *args, **kwargs: 0
+            underlying.clean_error = lambda *args, **kwargs: 0
+            try:
+                self.arm.connect()
+            finally:
+                underlying.clean_warn, underlying.clean_error = clean_warn, clean_error
+            self._require_no_controller_error()
+            deadline = time.monotonic() + 2.0
+            while underlying._first_report_over is not True:
+                if not self.arm.connected:
+                    raise RobotSetupError("로봇 초기 보고 대기 중 연결이 끊겼습니다")
+                if time.monotonic() >= deadline:
+                    raise RobotSetupError("로봇 초기 보고 시간 초과 · " + controller_diagnostic(self.arm))
+                time.sleep(.02)
+            self._require_no_controller_error()
+            # TCP is cached by the SDK. Before the first report its zeros are
+            # placeholders; servo faults can also prevent the cache updating.
+            self.tcp_offset = self._read_tcp_offset().tolist()
+            self.T_flange_tcp = xarm_pose_to_se3(self.tcp_offset)
+            try:
+                self.motion_evidence = attach_motion_evidence(self.arm)
+            except Exception as exc:
+                # Optional diagnostics must not change startup or task motion.
+                row("진단 기록", f"수동 보고 기록 시작 실패: {exc}")
+        except BaseException as exc:
+            try:
+                self.arm.disconnect()
+            except Exception:
+                pass
+            if isinstance(exc, (RobotSetupError, KeyboardInterrupt, SystemExit)):
+                raise
+            raise RobotSetupError(f"로봇 연결 초기화 실패: {exc}") from exc
         if np.linalg.norm(self.tcp_offset) > 1e-6:
             row("TCP", f"offset {self.tcp_offset} · 플랜지 좌표 자동 보정")
 
+    def _require_no_controller_error(self):
+        code, errors = self.arm.get_err_warn_code()
+        if (code != 0 or not isinstance(errors, (list, tuple)) or len(errors) != 2
+                or any(type(value) is not int for value in errors)):
+            raise RobotSetupError(f"로봇 오류/경고 조회 실패(code={code}, values={errors})")
+        if errors[0]:
+            action = (" · 정지 원인을 해소한 뒤 python run.py --recover-c31로 1회 해제할 수 있습니다"
+                      if errors[0] == 31 else " · xArm Studio에서 원인을 확인하세요")
+            raise RobotSetupError("로봇 시작 불가 · " + controller_fault_detail(self.arm, *errors)
+                                  + action)
+
+    def _read_tcp_offset(self):
+        try:
+            value = np.asarray(self.arm.tcp_offset, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise RobotSetupError("TCP offset 보고값 판독 오류") from exc
+        if value.shape != (6,) or not np.isfinite(value).all():
+            raise RobotSetupError("TCP offset 보고값은 유한한 6개 값이어야 합니다")
+        return value.copy()
+
     def get_tcp_pose(self):
-        """T_base_tcp (4x4, meters). TCP = flange if no offset is configured."""
+        """Controller-reported TCP (4x4, meters), including configured offset.
+
+        Kept for native command/path semantics. For an explicit encoder-based
+        observation use get_joint_states plus controller FK, recorded separately.
+        """
         code, pose = self.arm.get_position(is_radian=True)
         if code != 0:
             raise RuntimeError(f"get_position failed (code={code})")
         return xarm_pose_to_se3(pose), [float(v) for v in pose]
+
+    def _require_configuration_idle(self, label):
+        state_code, state = self.arm.get_state()
+        queue_code, pending = self.arm.get_cmdnum()
+        error_code, errors = self.arm.get_err_warn_code()
+        if (state_code or queue_code or error_code or not errors or errors[0]
+                or state not in (2, 4, 5) or pending != 0 or self.arm.mode != 0):
+            detail = (" · " + controller_fault_detail(self.arm, *errors)
+                      if not error_code and errors and errors[0] else "")
+            raise RobotSetupError(
+                f"{label} 설정 전/후 정지 상태 확인 실패 — 이동하지 않습니다 "
+                f"(mode={self.arm.mode}, state={state}, error/warn={errors}, "
+                f"pending={pending}, read_codes={[state_code, queue_code, error_code]}){detail}")
+
+    def configure_collision_sensitivity(self, requested):
+        """Apply the requested nonzero sensitivity without activating the arm.
+
+        SDK 1.18.4's high-level setter unconditionally calls set_state(0), even
+        with wait=False. Send its setting command alone after the idle check;
+        accept only a successful ACK and matching controller report. No reset
+        or persistent save: the configured value is checked on every run.
+        """
+        if type(requested) is not int or not 1 <= requested <= 5:
+            raise ValueError('robot.collision_sensitivity는 1~5 정수여야 합니다')
+
+        def read():
+            value = self.arm.collision_sensitivity
+            if type(value) is not int or not 0 <= value <= 5:
+                raise RobotSetupError(f'충돌 감도 보고값 판독 오류: {value!r}')
+            return value
+
+        self._require_configuration_idle('충돌 감도')
+        previous = actual = read()
+        if actual != requested:
+            reply = self.arm.core.set_collis_sens(requested)
+            if (not isinstance(reply, (list, tuple)) or not reply
+                    or type(reply[0]) is not int or reply[0] != 0):
+                raise RobotSetupError(f'충돌 감도 설정 실패 (reply={reply!r}) · '
+                                      + controller_diagnostic(self.arm))
+            deadline = time.monotonic() + 2.0
+            while True:
+                self._require_configuration_idle('충돌 감도')
+                actual = read()
+                if actual == requested:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RobotSetupError(f'충돌 감도 설정 확인 시간 초과 '
+                                          f'(요청={requested}, 보고={actual}) — 이동하지 않습니다')
+                time.sleep(.02)
+        self._require_configuration_idle('충돌 감도')
+        row('충돌 감도', f'요청 {requested} · 이전 {previous} → 보고 {actual} · 적용 확인 완료')
 
     def configure_tcp_offset(self, offset_mm_deg):
         """Apply a measured tool frame while idle, then verify the SDK report.
@@ -53,56 +167,41 @@ class XArm7:
         radians[3:] = np.radians(radians[3:])
         target = xarm_pose_to_se3(radians)
 
-        def require_idle():
-            state_code, state = self.arm.get_state()
-            queue_code, pending = self.arm.get_cmdnum()
-            error_code, errors = self.arm.get_err_warn_code()
-            if (state_code or queue_code or error_code or not errors or errors[0]
-                    or state not in (2, 4, 5) or pending != 0 or self.arm.mode != 0):
-                raise RuntimeError(
-                    f"TCP 설정 전/후 정지 상태 확인 실패 — 이동하지 않습니다 "
-                    f"(mode={self.arm.mode}, state={state}, error/warn={errors}, "
-                    f"pending={pending}, read_codes={[state_code, queue_code, error_code]})")
-
-        def read_offset():
-            try:
-                value = np.asarray(self.arm.tcp_offset, dtype=float)
-            except (TypeError, ValueError) as exc:
-                raise RuntimeError("TCP offset 보고값 판독 오류") from exc
-            if value.shape != (6,) or not np.isfinite(value).all():
-                raise RuntimeError("TCP offset 보고값은 유한한 6개 값이어야 합니다")
-            return value.copy()
-
         def matches(value):
             distance, angle = pose_delta(xarm_pose_to_se3(value), target)
             return distance <= 1e-5 and angle <= .001
 
-        require_idle()
-        actual = read_offset()
+        self._require_configuration_idle('TCP')
+        actual = self._read_tcp_offset()
         if not matches(actual):
             # An explicit idle/empty-queue check precedes this setting command.
             # Avoid SDK waiting on previously failed movement feedback.
             code = self.arm.set_tcp_offset(requested.tolist(), is_radian=False, wait=False)
             if code != 0:
-                raise RuntimeError(f"TCP offset 설정 실패 (code={code}) — 이동하지 않습니다")
+                raise RobotSetupError(f"TCP offset 설정 실패 (code={code}) · "
+                                      + controller_diagnostic(self.arm) + " — 이동하지 않습니다")
             deadline = time.monotonic() + 2.0
             while True:
-                require_idle()
-                actual = read_offset()
+                self._require_configuration_idle('TCP')
+                actual = self._read_tcp_offset()
                 if matches(actual):
                     break
                 if time.monotonic() >= deadline:
-                    raise RuntimeError(
+                    raise RobotSetupError(
                         f"TCP offset 설정 확인 시간 초과 — 이동하지 않습니다 "
                         f"(요청 mm/deg={requested.tolist()}, 보고 mm/rad={actual.tolist()})")
                 time.sleep(.02)
-        require_idle()
+        self._require_configuration_idle('TCP')
         self.tcp_offset = actual.tolist()
         self.T_flange_tcp = xarm_pose_to_se3(actual)
         row("TCP 설정", f"{requested.tolist()} mm/deg · 보고값 확인 완료")
 
     def get_joints_deg(self):
-        """Read actual joint angles for motion-cost comparisons, in degrees."""
+        """Read controller reference angles for native planning, in degrees.
+
+        SDK get_servo_angle defaults to is_real=False. This is not a physical
+        tracking-error measurement; feedback snapshots use get_joint_states.
+        """
         code, angles = self.arm.get_servo_angle(is_radian=False)
         joints = np.asarray(angles, dtype=float)
         if code or joints.shape != (7,) or not np.isfinite(joints).all():
@@ -311,7 +410,14 @@ class XArm7:
         time.sleep(0.5)
 
     def disconnect(self):
-        self.arm.disconnect()
+        try:
+            evidence = getattr(self, 'motion_evidence', None)
+            if evidence is not None:
+                evidence.close()
+        except Exception as exc:
+            print(f"[robot] 보고 기록 해제 실패: {exc}")
+        finally:
+            self.arm.disconnect()
 
     def __enter__(self):
         return self

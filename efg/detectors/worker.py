@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from ..paths import import_grasp_group, resolve
+from ..process_lifetime import require_main_thread
 from ..worker_protocol import WorkerClient, validate_camera_pose
 from .base import GraspDetector
 
@@ -39,6 +40,7 @@ def conda_python(env_name):
 
 class WorkerDetector(GraspDetector):
     def __init__(self, cfg, device="cuda", name="worker"):
+        require_main_thread()
         super().__init__(cfg, device)
         self.name = name
         self.requires_camera_pose = name == 'gfla'
@@ -62,7 +64,9 @@ class WorkerDetector(GraspDetector):
         extra = [str(resolve(p)) for p in cfg.get("pythonpath", [])]
         if extra:
             env["PYTHONPATH"] = os.pathsep.join(extra + [env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
-        cmd = [str(py), str(script), "--work_dir", self.work_dir] + args
+        launcher = Path(__file__).resolve().parents[1] / 'process_lifetime.py'
+        cmd = [str(py), str(launcher), str(os.getpid()), str(script),
+               "--work_dir", self.work_dir] + args
         print(f"[{name}] 워커 기동: {' '.join(cmd)}\n  로그: {self.log_path}")
         self._log = open(self.log_path, "w")
         self.proc = subprocess.Popen(cmd, cwd=str(Path(script).parent), env=env,

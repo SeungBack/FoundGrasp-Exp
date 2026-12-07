@@ -8,7 +8,8 @@ import pytest
 
 from efg import pick_plan
 from efg.camera import CameraError
-from efg.motion_command import MotionCommand, MotionCheckError, PlanRejected, approach_commands
+from efg.motion_command import (MotionCommand, MotionCheckError, PlanRejected,
+                                approach_commands, common_cartesian_limits)
 from efg.se3 import se3_to_xarm_pose
 from efg.transfer_plan import TransferRoute
 
@@ -60,7 +61,7 @@ def scene(monkeypatch):
         return TransferRoute(name, pre, target, 1, commands, grasp)
 
     routes = (route('configured', .4), route('alternative', .45))
-    monkeypatch.setattr(pick_plan, 'transfer_route_candidates', lambda *a, **kw: iter(routes))
+    monkeypatch.setattr(pick_plan, 'iter_transfer_route_candidates', lambda *a, **kw: iter(routes))
     return SimpleNamespace(robot=robot, arm=arm, cfg=cfg, selected=selected,
                            routes=routes, start=start, grasp=grasp, pre=pre)
 
@@ -173,7 +174,8 @@ def test_full_chain_retiming_only_slows_connected_rise_and_preserves_nominal_tra
     scene.arm.reject = reject_once
     plan = prepare(scene)
     assert plan.speed_scale == .8
-    original = approach_commands(scene.start, scene.pre, scene.grasp, scene.cfg['robot']) + scene.routes[0].commands
+    original = common_cartesian_limits(
+        approach_commands(scene.start, scene.pre, scene.grasp, scene.cfg['robot']) + scene.routes[0].commands)
     accepted = plan.approach_commands + plan.transfer_route.commands
     scales = (1., 1., .8, .8, 1.)
     for nominal, actual, written, scale in zip(original, accepted, scene.arm.writes[-5:], scales):
@@ -202,6 +204,34 @@ def test_plan_snapshots_are_immutable_and_detached_from_inputs(scene):
         plan.start_tcp[0, 3] = 0.
     with pytest.raises(FrozenInstanceError):
         plan.speed_scale = .1
+
+
+def test_rotating_approach_still_native_checks_and_retimes_exact_commands(scene):
+    from scipy.spatial.transform import Rotation
+    s = scene
+    s.cfg['robot'].update(transfer_joint_speed_screen_deg_s=144,
+                          travel_speed_mm_s=1000, travel_acc_mm_s2=2160)
+    for T in (s.pre, s.grasp):
+        T[:3, :3] = Rotation.from_euler('z', 100, degrees=True).as_matrix() @ s.start[:3, :3]
+    s.robot.flange_ik_joints_deg.side_effect = lambda T: np.array(
+        [0.] * 6 + [Rotation.from_matrix(T[:3, :3] @ s.start[:3, :3].T).as_euler('xyz', degrees=True)[2]])
+    rejected = False
+    def reject_once(kind, args, kw):
+        nonlocal rejected
+        if not rejected:
+            rejected = True
+            return 1, 24
+        return 0, 0
+    s.arm.reject = reject_once
+    plan = prepare(s, j7_limits=(-180., 180.))
+    assert plan.approach_joint_rate_screen[0]['tcp_speed_per_command_speed'] < 1
+    assert plan.approach_commands[0].speed == pytest.approx(640)
+    assert plan.approach_commands[0].acceleration == pytest.approx(2160 * .8**2)
+    for accepted, written in zip(plan.approach_commands, s.arm.writes[-5:-3]):
+        assert tuple(written[1]) == accepted.target
+        assert written[2]['speed'] == accepted.speed
+        assert written[2]['mvacc'] == accepted.acceleration
+    assert_checks_only(s)
 
 
 def test_changed_actual_start_after_success_prevents_returning_a_plan(scene):
@@ -242,8 +272,70 @@ def test_release_joint_outside_hard_limit_is_not_a_retryable_grasp_failure(scene
     route = scene.routes[0]
     commands = (*route.commands[:-1], replace(route.commands[-1], target=[0.] * 6 + [91.]))
     invalid = replace(route, commands=commands, nominal_commands=commands)
-    monkeypatch.setattr(pick_plan, 'transfer_route_candidates', lambda *a, **kw: [invalid])
+    monkeypatch.setattr(pick_plan, 'iter_transfer_route_candidates', lambda *a, **kw: iter([invalid]))
     with pytest.raises(RuntimeError, match='릴리즈 목표 J7') as caught:
+        prepare(scene)
+    assert not isinstance(caught.value, PlanRejected)
+    assert not scene.arm.writes
+
+
+def test_approach_joint_rate_screen_preserves_contact_limits_and_checks_exact_commands(scene):
+    scene.cfg['robot']['transfer_joint_speed_screen_deg_s'] = 144.
+    scene.robot.flange_ik_joints_deg.side_effect = lambda T: [0., 300 * (.5 - T[2, 3]), 0., 0., 0., 0., 0.]
+    original = approach_commands(scene.start, scene.pre, scene.grasp, scene.cfg['robot'])
+    plan = prepare(scene)
+    # The 350 mm stop-to-stop travel peaks at sqrt(700*350), not 600 mm/s.
+    # Cap speed at 144/.3 while retaining the configured acceleration.
+    assert plan.approach_commands[0].speed == pytest.approx(480.)
+    assert plan.approach_commands[0].acceleration == original[0].acceleration
+    assert plan.approach_commands[1].speed == pytest.approx(np.sqrt(700. * 100.))
+    assert plan.approach_commands[1].acceleration == original[1].acceleration
+    for accepted, nominal, written in zip(plan.approach_commands, original, scene.arm.writes[:2]):
+        assert accepted.target == nominal.target and accepted.radius == nominal.radius
+        assert written[2]['speed'] == accepted.speed
+        assert written[2]['mvacc'] == accepted.acceleration
+    assert len(plan.approach_joint_rate_screen) == 2
+    assert_checks_only(scene)
+
+
+@pytest.mark.parametrize('joint,value,reason', [(6, 84., 'J7'), (1, 300., '증폭 과다')])
+def test_unsafe_approach_interior_rejects_before_return_route_search(scene, monkeypatch, joint, value, reason):
+    scene.cfg['robot']['transfer_joint_speed_screen_deg_s'] = 144.
+
+    def ik(T):
+        q = np.zeros(7)
+        if .31 < T[2, 3] < .34:
+            q[joint] = value
+        return q
+
+    scene.robot.flange_ik_joints_deg.side_effect = ik
+    routes = Mock()
+    monkeypatch.setattr(pick_plan, 'iter_transfer_route_candidates', routes)
+    with pytest.raises(PlanRejected, match='접근 경로 준비 실패.*' + reason):
+        prepare(scene, j7_limits=(-79., 80.))
+    routes.assert_not_called()
+    assert not scene.arm.writes
+    scene.robot.stop_motion.assert_not_called()
+
+
+def test_approach_samples_are_included_in_displayed_wrist_range(scene):
+    scene.cfg['robot']['transfer_joint_speed_screen_deg_s'] = 144.
+    scene.robot.flange_ik_joints_deg.side_effect = lambda T: [0.] * 6 + [
+        max(0., 20. - 200. * abs(T[2, 3] - .4))]
+    plan = prepare(scene)
+    assert plan.j7_range_deg[1] > 18.5  # The return route never goes above z=.36.
+
+
+def test_approach_ik_fault_is_not_hidden_as_candidate_rejection(scene):
+    scene.cfg['robot']['transfer_joint_speed_screen_deg_s'] = 144.
+
+    def fault(T):
+        scene.robot.last_ik_failure = 'SDK code=10'
+        scene.arm.errors = [31, 0]
+        return None
+
+    scene.robot.flange_ik_joints_deg.side_effect = fault
+    with pytest.raises(RuntimeError, match='정지 확인 실패') as caught:
         prepare(scene)
     assert not isinstance(caught.value, PlanRejected)
     assert not scene.arm.writes

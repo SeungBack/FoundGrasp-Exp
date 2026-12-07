@@ -1,15 +1,7 @@
-# exp_foundgrasp 기본 설정 — 모든 동작 옵션은 이 파일에서 바꾼다.
-#
-#   실행 시 일시 변경:  python run.py --set floor_limit.enabled=true --set live.enabled=false
-#   실험별 설정 파일:   configs/my_exp.yaml 에 `base: default.yaml` 을 두고 바꿀 항목만 기술
-#   경로 항목은 프로젝트 루트(exp_foundgrasp/) 기준 상대 경로 허용.
-
-# ---------------------------------------------------------------- 파지 검출 백엔드
-# detector.name으로 방법 선택. FoundGrasp 독립 추론 경로의 후처리 예외는 아래 참조.
-#   foundgrasp | anygrasp | gfla | rngnet | economicgrasp | hggd
-#   FoundGrasp detector only: --set detector.foundgrasp.refiner.enabled=false
-# 비교군은 각자의 conda 환경에서 워커로 돈다 (envs/setup_*.sh 로 생성).
-# 체크포인트는 전부 RealSense 학습본 (D435).
+# exp_foundgrasp 실행 설정 — 동작 옵션은 이 파일에서 관리한다.
+# 현재 통합 실행 설정을 병합했으며 별도 base 상속은 없다.
+# 일시 변경: python run.py --set 항목=값
+# 경로는 프로젝트 루트(exp_foundgrasp/) 기준 상대 경로 허용.
 detector:
   name: foundgrasp
   device: cuda
@@ -26,6 +18,8 @@ detector:
       weights: checkpoints/foundgrasp/G_V_dpt_fonly.pt   # RealSense 검출기용 refiner
       env:                        # VERIFIER_* 덮어쓰기 (기본값은 efg/detectors/foundgrasp.py)
         VERIFIER_BODY: center     # 측정면 검사: 5mm 셀 중심이 몸체 내부일 때 검사 (overlap보다 덜 보수적)
+    nms: true
+    top_k: 50
   economicgrasp:
     conda_env: efg-economicgrasp
     script: ~/Workspaces/FoundGrasp/ext/EconomicGraspPrivate/sim_worker.py
@@ -33,23 +27,21 @@ detector:
   anygrasp:
     conda_env: efg-anygrasp
     script: workers/anygrasp_worker.py
-    args: [--sdk_dir, ~/Workspaces/anygrasp_sdk,
-           --checkpoint, ~/Workspaces/anygrasp_sdk/ckpts/checkpoint_detection.tar]
+    args: [--sdk_dir, ~/Workspaces/anygrasp_sdk, --checkpoint, ~/Workspaces/anygrasp_sdk/ckpts/checkpoint_detection.tar,
+        --seed, '0', --gripper_height, '0.02']
     poll_interval_s: 0.005     # 모델 내부 시간과 통신 포함 검출 시간은 별도로 기록
   rngnet:
     conda_env: efg-hggd
     script: workers/rngnet_worker.py
-    args: [--repo_dir, ~/Workspaces/RegionNormalizedGrasp,
-           --checkpoint, ~/Workspaces/RegionNormalizedGrasp/checkpoints/realsense,
-           --seed, '0']
+    args: [--repo_dir, ~/Workspaces/RegionNormalizedGrasp, --checkpoint,
+        ~/Workspaces/RegionNormalizedGrasp/checkpoints/realsense, --seed, '0']
     pythonpath: [workers/shims]
     poll_interval_s: 0.005
   gfla:
     conda_env: efg-gfla
     script: workers/gfla_worker.py
-    args: [--repo_dir, ~/Workspaces/GFLA-release,
-           --checkpoint, ~/Workspaces/GFLA-release/base_weights/realsense_best.pth,
-           --seed, '0']
+    args: [--repo_dir, ~/Workspaces/GFLA-release, --checkpoint,
+        ~/Workspaces/GFLA-release/base_weights/realsense_best.pth, --seed, '0']
     poll_interval_s: 0.005
     request_timeout_s: 300
     # 추가 입력: 캡처 시점 T_base_cam. 작업대 좌표계 = 로봇 베이스 가정 (depth 평면 추정 없음).
@@ -60,25 +52,26 @@ detector:
     pythonpath: [workers/shims]
 
 # ---------------------------------------------------------------- 실행 후처리
-# FoundGrasp 최종 폭은 그대로 사용. AnyGrasp/GFLA/RNGNet 출력에는 실행 개방 여유 x1.2 적용.
+# 모든 검출기의 최종 출력 폭에 실행 개방 여유 x1.2 적용 (실측 stroke 120mm 이하).
 # FoundGrasp 내부 decode는 x1.2 후 refiner가 폭을 재선택; AnyGrasp SDK 내부 배율은 비공개.
-# GFLA 원본 +16mm는 유지한 뒤 x1.2, RNGNet 예측 폭에는 x1.2를 한 번 적용.
-# FoundGrasp는 독립 detect() 출력에 폭 한계·ROI·IK만 적용 (기각된 score<=0 제외).
-# 공통 비교 설정은 benchmark.yaml. 상세: efg/postprocess.py
+# FoundGrasp refiner 이후 폭, GFLA +16mm 포함 출력, RNGNet 예측 폭 모두 최종 단계에서 x1.2.
+# FoundGrasp detect() 출력에도 현재 common 프로토콜의 공유 필터를 적용한다.
+# 공통 실행 프로토콜 상세: efg/postprocess.py
 postprocess:
   roi_depth_mask: true        # 입력에서 scan_roi_px 밖 depth = 0
-  max_open_m: 0.10           # 그리퍼 개방 한계 — 출력 폭이 이보다 큰 후보 배제. 플렉스 팁 실측 필요
-  open_multiplier: 1.2        # AnyGrasp 및 비교군 실행 개방 마진. FoundGrasp에는 추가 적용 안 함
-  collision:                  # 비교군 공유 충돌필터. FoundGrasp 독립 경로에서는 생략
+  max_open_m: 0.10           # 검출 후보 개방 폭 상한; 실물 최대 간격 120mm와 별도
+  open_multiplier: 1.2        # 모든 검출기 최종 폭에 적용; 실행 상한은 gripper.stroke_mm
+  collision:                  # 공통 점군 충돌필터 (검출기 내부 검사와 별도)
     enabled: true
     backend: auto             # CUDA 가능 시 GPU 계산, 아니면 CPU (동일 Open3D voxel 점군)
     voxel_size_m: 0.01
-    approach_dist_m: 0.043
-    thresh: 0.001
+    approach_dist_m: 0.05
+    thresh: 0.01
 
 # ---------------------------------------------------------------- 캘리브레이션ㅁㅁ
 # (02.dev/hand_eye_calib 참조). intrinsics를 null로 두면 카메라 스트림 K 사용 —
 # hand-eye와 같은 K를 써야 역투영 좌표가 일관된다.
+  protocol: common
 calib:
   hand_eye: /home/user/r_foundgrasp/02.dev/hand_eye_calib/outputs/hand_eye_latest.yaml
   intrinsics: hand_eye        # 위 파일의 camera_intrinsics에서 K/D를 함께 읽음
@@ -88,31 +81,33 @@ calib:
 # TCP offset은 아래 실측값을 연결 시 적용·확인. TCP payload는 실제 그리퍼 질량/무게중심 설정.
 robot:
   ip: "192.168.1.214"
-  tcp_offset_mm_deg: [0, 0, 203, 0, 0, 0] # 플랜지→팁 끝 중앙. XYZ mm / RPY deg, 이동 전 적용
-  # 스캔(홈) 자세 — 카메라가 박스 중심 상방에 수직으로 오도록
-  # scripts/align_scan_pose.py(자동) 또는 teach_scan_pose.py(수동)로 갱신
-  home_joints_deg: [-11.18, -22.16, -17.76, 77.08, -6.72, 98.24, -28.69]
+  collision_sensitivity: 1   # 사용자 지정: 연결 시 적용·보고값 확인 (1~5, 값이 클수록 민감)
+  tcp_offset_mm_deg: [0, 0, 197, 0, 0, 0] # 사용자 재확인: 플랜지 장착면→팁 약 197mm. XYZ mm / RPY deg
+  # 새 pick 스캔 자세 — 2026-12-03 수동 기록, bin_layout_20261203_113911_745894
+  home_joints_deg: [14.426332, -20.496133, 20.666645, 67.807435, 7.095395, 87.068099, 33.498493]
   home_joint_speed_deg_s: 180 # 홈 복귀 조인트 속도 (deg/s), SDK 1.18.4 명령 상한
   home_joint_acc_deg_s2: 450  # 홈 복귀 가속도 (deg/s²)
   travel_speed_mm_s: 1000    # 홈 -> pre-grasp 이동 속도 상한 (mm/s)
-  travel_acc_mm_s2: 1800     # 홈 -> pre-grasp 가속도; 잡기 직전 접근 가속도와 분리
+  travel_acc_mm_s2: 2160     # 홈 -> pre-grasp 가속도 상한 (mm/s²)
   lift_speed_mm_s: 1000      # 복귀·자세 전환 공통 속도 상한 (mm/s)
-  retreat_speed_mm_s: 850    # 파지 후 pre-grasp 복귀 속도 상한
+  retreat_speed_mm_s: 200    # 첫 후퇴 속도 상한 (mm/s); native 검사에서 추가 감속 가능
   reorient_speed_mm_s: 1000  # pre-grasp 이후 상승 속도 상한 (grasp 모드는 파지 방향 유지)
   reorient_angular_speed_deg_s: 300 # 회전량/이동거리 기반 속도 산정 기준 (관절 속도 보장은 아님)
   reorient_acc_mm_s2: 1800   # pre-grasp 이후 상승·자세 전환 가속도
   rise_ik_step_mm: 20       # 상승 중간 자세 IK 검사 간격 (경로/특이점 통과 보장은 아님)
   rise_ik_step_deg: 5       # 병진·회전 중 더 촘촘한 간격 사용; 선정 시와 상승 전 재검사
-  lift_acc_mm_s2: 800        # 파지 후 pre-grasp 복귀 가속도; 자유 공간 상승보다 낮게 유지
-  approach_speed_mm_s: 250   # 잡기 직전 pre-grasp -> grasp 구간만 감속 (mm/s)
-  approach_acc_mm_s2: 1100   # 잡기 직전 pre-grasp -> grasp 가속도
-  pregrasp_blend_radius_mm: 20 # pre-grasp 통과 반경; 양쪽 구간 길이의 1/4 이하로 제한
-  retreat_blend_radius_mm: 50 # 복귀 -> 상승 경유점 통과 반경; 길이의 1/4 이하로 제한
+  transfer_joint_speed_screen_deg_s: 144 # IK 표본 관절속도 예산; 180°/s의 80%, 실제 연결 궤적 보장은 아님
+  lift_acc_mm_s2: 1800      # 파지 후 상승 가속도 상한 (mm/s²); 관절속도·native 검사에서 필요 시 감속
+  approach_speed_mm_s: 250   # 마지막 pre-grasp -> grasp 100mm 접근 상한 (mm/s); 접촉 구간 감속
+  approach_acc_mm_s2: 900    # 최종 접근 가속도 상한 (mm/s²); 경로 사전 검사에서 추가 감속 가능
+  pregrasp_blend_radius_mm: 10 # 접촉 전 진입 코너 연결 반경(mm); 폭 확인 후 명령이 제때 도착해야 연결
+  retreat_blend_radius_mm: 0 # 추가 자세 전환 코너의 기본 정지 유지
   approach_confirm_s: 0.05   # 파지점 도착·정지·빈 큐 연속 확인 시간 (0.04~1초)
   approach_timeout_s: 60     # 연속 접근 완료 대기 한도
   # tcp_payload: {weight_kg: 1.9, com_mm: [7, 1, 48]}   # 지정 시 연결마다 컨트롤러에 설정
 
 # ---------------------------------------------------------------- 카메라 (D435)
+  first_retreat_blend_radius_mm: 10 # 첫 후퇴 -> 상승 연결 반경 상한 (mm)
 camera:
   width: 1280
   height: 720
@@ -144,9 +139,12 @@ gripper:
   release_margin_mm: 5       # max(선정 개방 폭, 현재 파지 폭) + 여유 (전체 stroke 이하)
   release_confirm_s: 0.1    # 기준 폭 이상을 유지하는 시간; 시간만으로 놓았다고 판정하지 않음
   release_timeout_s: 5.0     # 최초 개방 명령부터 폭 확인까지 전체 한도 (재전송 포함)
-  release_full_open_tolerance_mm: 2.0 # 최대 개방만 98mm 이상 허용 (100mm 도구); 일반 목표 오차는 별도
-  stroke_mm: 100.0            # 전체 스트로크. 팁 교체 시 실측 갱신
-  tip_length_mm: 80.0         # 시각화용 교체형 팁 전체 길이 (끝단 패드 포함)
+  release_full_open_tolerance_mm: 2.0 # 최대 개방 목표에서만 stroke - 2mm까지 허용; 일반 목표 오차는 별도
+  stroke_mm: 120.0            # 실측 안쪽 패드 간격 0–120mm; 모터 위치%와 선형 환산
+  tip_length_mm: 80.0         # 핑거 뿌리→끝 길이 (접근축 z); 실행 충돌 검사·바닥 제한·시각화 공통
+  finger_width_mm: 25.0       # 핑거 너비 (x)
+  finger_thickness_mm: 6.0    # 금속 두께 (개폐축 y)
+  pad_thickness_mm: 1.0       # 안쪽 고무 두께; 부착 범위 미측정으로 안쪽 면 전체를 근사
   pre_open_margin_mm: 0       # postprocess에서 배율 적용한 개방 폭에 더할 여유
   grip_success_min_pct: 2.0   # close 후 finger 위치가 이보다 크면 파지 성공 (간격 판정).
                               # 플렉스 팁은 이 판정이 부정확 — payload_check 병용 또는
@@ -154,48 +152,55 @@ gripper:
 
 # ---------------------------------------------------------------- 후보 선정
 # score 순위대로 아래 기하·IK 조건을 처음 통과한 후보를 실행 (score 절대값 기준 없음)
+  pre_open_during_reporting: true # 후보 확정 직후 폭 준비; 최종 접근 전 도착 검증 유지
 selection:
   workspace_x_m: [0.15, 0.60]   # base 좌표계 작업 공간 (m) — 밖의 그립 지점 제외
-  workspace_y_m: [-0.35, 0.35]
-  workspace_z_m: [-0.01, 0.35]
+  workspace_y_m: [0.0, 0.60]  # 좌우 교환한 pick 영역; 기록 ROI 관측 Y 약65~496mm 포함
+  workspace_z_m: [0.05, 0.41]  # 이전 범위를 사용자 확인 상승량60mm만큼 이동
   approach_max_tilt_deg: 25     # 접근 방향과 수직(base -z)의 최대 각도. 29°에서 self-collision 실측
   pre_grasp_offset_m: 0.10      # 접근 방향 반대로 물러난 pre-grasp 거리
   use_grasp_depth: true         # 검출기가 예측한 그립별 depth 반영
-  approach_extra_m: 0.05      # 추가 삽입 50mm (+ 예측 depth). 팁 길이는 robot.tcp_offset_mm_deg로 보정
+  approach_extra_m: 0.049        # 기존 실행값 50mm 유지; 검출 depth에 추가
   lift_height_m: 0.1           # 높은 이송 경유점의 최소 높이 = grasp z + 이 값
   ik_check_per_candidate: true
   j7_limit_deg: [-89, 90]       # 파지·상승 대칭 후보 모두에 적용하는 J7 허용 범위 (케이블 꼬임 방지)
-  j7_selection_margin_deg: 10 # 선정·파지점 재계획은 [-79,80]°; 실측도 여유 부족 시 닫기 전 재선정
+  j7_selection_margin_deg: 10 # 접근 전 후보는 [-79,80]°; 도착 후에는 실제 한계로 복귀 경로 재검사
   camera_up:                    # 손목 카메라 하향 자세 배제 (바닥·박스 충돌 방지)
     prefer: true                # 카메라 하향 제한 적용; 경로 관절비용 동률이면 상향 우선
     max_down_deg: 20            # 카메라 측면 방향이 수평 아래로 이보다 기울면 탈락
 
 # ---------------------------------------------------------------- 작업 장면
 # 스캔 영역 (컬러 이미지 픽셀 [x1, y1, x2, y2]) — 물체 박스 내부. scripts/set_roi.py 로 지정
-scan_roi_px: [300, 100, 1000, 620]
+scan_roi_px: [450, 45, 1100, 693] # 2026-12-03 새 스캔 자세에서 사용자가 지정
 
 # 릴리즈(놓는 박스 상방) 자세 — scripts/teach_drop.py 로 티칭
 drop:
-  joints_deg: [17.72, 7.1, 13.13, 82.38, -1.26, 76.13, 30.97]
+  joints_deg: [-10.645556, -16.972328, -17.622921, 68.904649, -5.139718, 85.155337, -27.147944]
   lift_orientation: grasp   # 각 높이에서 먼저 검사할 자세; grasp는 파지 자세 유지
                             # upright/home: 상승 중 수직/홈 자세로 회전하는 기존 모드
+  escape_path: approach_axis # 최저 높이에서 첫100mm 역접근축을 상공까지 직선 연장하는 대안 우선
+                            # 기존 workspace·관측 핑거 간섭 증가·전체IK/native 검사를 통과해야 채택
+                            # 불가하면 기존 경로 검토. 잡힌 물체/실제 블렌딩의 안전·C24 해소 보장은 아님
   route_search: true         # 높이·자세 대안을 낮은 경로부터 검사, 통과한 경로 실행
+  tilt_correction_fractions: [0.25, 0.5, 0.75, 1.0] # 파지→가장 가까운 수직 자세 사이 보정 비율
   upright_yaw_offsets_deg: [15, -15, 30, -30] # 기존 경로 소진 후 수직 자세의 방향 대안; []이면 해제
                                              # 추가 회전은 min_transfer_height 위에서 시작하도록 경유점/반경 제한
-  height_search_step_m: 0.02 # 높이 탐색 최대 간격 20mm: 통상 목표 Z 260/280/300/320/340/360mm
-  min_transfer_height_m: 0.25 # 이송 하한(base TCP z): 빈 10cm·적재물 고려한 사용자 지정 25cm
+  height_search_step_m: 0.01 # 높이 탐색 최대 간격 10mm, 좁은 IK 가능 구간도 검사
+  min_transfer_height_m: 0.31 # 기존 이송 하한250mm + pick 상승60mm, 상대 여유 유지
                               # null이면 via_height만 사용. 실제 목표에는 아래 높이 여유를 더함
   joint_speed_deg_s: 180      # 상승 정지 후 조인트 이송 상한 (사전 검사에서 필요 시 감속)
-  joint_acc_deg_s2: 350       # 이송 가속도 (deg/s²)
+  joint_acc_deg_s2: 420       # 상승 정지 후 조인트 이송 가속도 상한 (deg/s²)
   transfer_blend_radius_mm: 0 # 선형 상승→조인트 이송 혼합 연결에서 C24 재발: 상승 정지 확인 후 이송
+  cartesian_transfer_blend_radius_mm: 10 # 같은 릴리즈 TCP까지 Cartesian 연결 우선; 기각 시 위 정지 경로
   transfer_clearance_margin_mm: 10 # 높은 경유점 여유; 블렌딩 반경보다 작으면 반경만큼 확보
   transfer_timeout_s: 60     # 상승/이송 완료 대기 한도
   transfer_confirm_s: 0.05   # transfer_blend_radius_mm=0일 때 상승 도착·정지 확인 (0.04~1초)
   arrival_confirm_s: 0.05    # 릴리즈 관절 목표 도착·정지·빈 큐 확인 시간 (0.04~1초)
-  via_height_m: 0.35          # 기존 기준 높이(base z, m). 경로 탐색은 min_transfer_height부터 낮은 순
+  via_height_m: 0.41          # 기존 기준350mm + pick 상승60mm. 경로 탐색은 min_transfer_height부터 낮은 순
                               # 각 후보는 max(grasp+lift_height, 후보 높이, pre-grasp+5cm)
                               # + max(높이 여유, 유효 블렌딩 반경). 실제 선택 높이는 로그에 출력
 
+  height_offset_mm: 0         # 최종 놓기 높이Z314.66mm를 직접 기록했으므로 +100mm 중복 적용하지 않음
 retry:
   max_inference_retries: 3    # 후보 0/선정 실패 시 새 프레임으로 추가 추론할 횟수
   no_candidate_wait_s: 2.0   # 자동 모드: 후보 소진 시 이 시간 대기 후 자동 재스캔
@@ -213,19 +218,33 @@ grip_check:
 payload_check:
   enabled: false
   baseline_path: configs/calib/payload_baseline.npz
-  min_delta_nm: null          # null이면 캘리브레이션 권장값 (샘플 물체 신호의 35%)
+  min_delta_nm:               # null이면 캘리브레이션 권장값 (샘플 물체 신호의 35%)
   samples: 12                 # 판정당 토크 표본 수 (중앙값)
   settle_s: 0.4               # 릴리즈 자세 도착 후 잔진동 안정화 대기
 
 # ---------------------------------------------------------------- 안전 옵션
-# 빈 박스 높이맵 기반 하강 제한 — scripts/scan_box_floor.py 로 맵 생성 후 enabled: true.
+# 새 바닥 기준 = 이전 base Z≈0 + 사용자 확인 상승60mm. 이전 높이맵은 사용하지 않는다.
+# 새 영상의 바닥 추정82.7mm와의 차이는 미해결; 영상값으로 캘리브레이션/평면을 자동 보정하지 않았다.
 # 선정 그립의 TCP·핑거 끝이 (표면 z + clearance) 아래로 가지 않게 삽입량을 축소하고,
-# min_insertion 밑으로 줄여야 하면 후보를 탈락시켜 재선정
+# 검출 depth 또는 min_insertion 밑으로 줄여야 하면 후보를 탈락시켜 재선정.
+# 바닥·벽 높이맵을 새로 스캔해 사용할 때는 source: map 으로 변경.
 floor_limit:
-  enabled: false
+  enabled: true
+  source: plane              # plane: 수평 바닥 | map: 빈 박스 높이맵
+  plane_z_m: 0.06            # 기존 물리 기준에 배치 상승량만 반영(m), TCP 높이 아님
   map_path: configs/calib/box_floor.npz
   clearance_m: 0.008
   min_insertion_m: 0.010
+
+# 검출기 내부 검사와 별개로 최종 TCP/실제 개방 폭의 실물 핑거를 검사한다.
+# 모든 방법에 동일 적용. ROI 밖을 포함한 관측 점군만 검사하며 가림 영역,
+# 하우징/카메라/팔/잡은 물체, scan→pre 및 닫힘·상승·이송 충돌은 보장하지 않는다.
+execution_collision:
+  enabled: true
+  voxel_size_m: 0.003      # 7mm 핑거 두께보다 작은 공간 해상도
+  clearance_m: 0.003       # 기하 여유; 카메라 절대 오차의 보증 범위가 아님
+  min_points: 3            # 고립 voxel 제거 + 간섭 voxel 하한 (노이즈 완전 제거 보장 아님)
+  insertion_policy: report # 관측 간섭 기록 전용. 이 검사로 후보 기각/목표 후퇴를 하지 않음
 
 # ---------------------------------------------------------------- 모니터링·산출물
 live:
@@ -249,4 +268,44 @@ rerun:
 output:
   dir: outputs
   verbose: false             # true 또는 --verbose: refiner·필터·모션 상세 출력
-  save_cycles: false          # true면 사이클별 후보/선정 오버레이 저장 (outputs/<실행이름>/cycleNNN_grasps.jpg)
+  save_cycles: true           # true면 사이클별 후보/선정 오버레이 저장 (outputs/<실행이름>/cycleNNN_grasps.jpg)
+experiment_console:
+  confirm_failures: false
+  limits:
+    max_attempts:
+    max_consecutive_failures:
+    max_no_candidates:       # consecutive no-candidate OR planning-failed scans
+scale_pilot:
+  enabled: true
+  required: false # 관찰 전용: 미연결·미측정·도착 미감지는 실행을 막지 않음
+  # Pilot threshold selected for arrival testing; not a calibrated 1 g resolution.
+  min_increase_g: 1
+  # Compare the measured increase directly. Keep the display-resolution band
+  # in the log; it does not cause threshold_ambiguous in this mode.
+  threshold_rule: direct  # resolution_band restores the conservative comparison
+  device:       # discover DYMO M25 by VID/PID, not a fixed hidraw number
+  timeout_s: 10
+  # Destination bin sits on the scale; count the first threshold-crossing
+  # report as arrival, without waiting for convergence or checking bounce-out.
+  positive_detection: first_increase  # stable restores settled post readings
+  # Auto mode: post measurement overlaps next vision; fresh baseline overlaps
+  # approach. Optional unfinished readings are skipped before close/next cycle.
+  overlap_measurements: true
+  stability:
+    window_s: 1
+    # Observed M25 reports arrive about once per second. Two fresh stable
+    # reports must span >=1 s; three can add about 1 s per measurement.
+    # If the first pair is <1 s apart, another report is still required.
+    # This pilot uses fewer confirmation samples; use 3 for the previous setting.
+    min_samples: 2
+    tolerance_g: 2
+    max_gap_s: 1.5
+  auto_zero_under_zero: true
+_console:
+  mode: continuous
+  confirm_failures: false
+  limits:
+    max_attempts: 10
+    max_no_candidates: 1
+    max_consecutive_failures: 1
+# run.py and the console share experiment_runner; run.py applies these limits.
